@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::U256;
+use alloy_primitives::{B256, U256};
 use base_common_genesis::BaseUpgrade;
 
 use crate::{AlloyUpgradeSignalReader, UpgradeSignalMetricLayer, UpgradeSignalMetrics};
@@ -39,12 +39,20 @@ impl UpgradeSignal {
 pub struct UpgradeSignalSchedule {
     /// Signals read from L1.
     pub signals: Vec<UpgradeSignal>,
+    /// Cumulative contract schedule ID at the read block, zero when unknown.
+    pub schedule_id: B256,
 }
 
 impl UpgradeSignalSchedule {
     /// Creates a new upgrade signal schedule.
     pub const fn new(signals: Vec<UpgradeSignal>) -> Self {
-        Self { signals }
+        Self { signals, schedule_id: B256::ZERO }
+    }
+
+    /// Sets the cumulative contract schedule ID observed with this schedule.
+    pub const fn with_schedule_id(mut self, schedule_id: B256) -> Self {
+        self.schedule_id = schedule_id;
+        self
     }
 }
 

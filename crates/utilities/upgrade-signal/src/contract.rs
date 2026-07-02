@@ -2,14 +2,14 @@
 
 use core::time::Duration;
 
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, TransactionInput, TransactionRequest};
 use alloy_sol_types::{SolCall, sol};
 use base_common_genesis::BaseUpgrade;
-use futures::future::{join_all, try_join};
+use futures::future::try_join;
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     UpgradeSignal, UpgradeSignalError, UpgradeSignalMetricLayer, UpgradeSignalMetrics,
@@ -17,21 +17,36 @@ use crate::{
 };
 
 sol! {
-    /// L1 upgrade signal interface.
+    /// L1 upgrade signal interface (`base/contracts` `ProtocolVersions`).
     ///
     /// The address can be a proxy. Nodes only depend on this read interface.
     interface IUpgradeSignal {
-        /// Emitted when an activation timestamp is set for an upgrade ID.
-        event TimestampSet(string indexed upgradeId, uint256 timestamp);
+        /// One registered upgrade in the contract schedule.
+        struct Upgrade {
+            /// Upgrade ID string the upgrade was registered under.
+            string name;
+            /// L2 activation timestamp, `0` when no activation is scheduled.
+            uint64 timestamp;
+            /// Minimum node protocol version required to follow the upgrade.
+            uint256 protocolVersion;
+            /// Cumulative schedule hash through this upgrade's last update.
+            bytes32 scheduleId;
+        }
 
-        /// Emitted when a protocol version is set for an upgrade ID.
-        event ProtocolVersionSet(string indexed upgradeId, uint256 protocolVersion);
+        /// Emitted when an upgrade is registered.
+        event UpgradeRegistered(bytes32 indexed key, uint256 indexed index, string upgradeId, uint256 protocolVersion);
 
-        /// Returns the activation timestamp for `upgradeId`.
-        function getTimestamp(string upgradeId) external view returns (uint256);
+        /// Emitted when an activation timestamp is set for an upgrade key.
+        event TimestampSet(bytes32 indexed key, uint256 timestamp);
 
-        /// Returns the minimum node protocol version for `upgradeId`.
-        function getProtocolVersion(string upgradeId) external view returns (uint256);
+        /// Emitted when the cumulative schedule ID changes.
+        event ScheduleIdUpdated(bytes32 indexed oldScheduleId, bytes32 indexed newScheduleId, uint256 indexed blockNumber);
+
+        /// Returns the cumulative schedule hash over every registered upgrade update.
+        function scheduleId() external view returns (bytes32);
+
+        /// Returns the full ordered schedule of registered upgrades.
+        function getSchedule() external view returns (Upgrade[] memory);
     }
 }
 
@@ -81,7 +96,7 @@ impl AlloyUpgradeSignalReader {
 
     /// Returns the L1 block number and concrete block ID for the configured block tag.
     ///
-    /// Pinning reads to a concrete block hash ensures every per-upgrade call in a schedule observes
+    /// Pinning reads to a concrete block hash ensures the schedule and schedule ID calls observe
     /// the same L1 state. The block tag (finalized by default) keeps the schedule reorg-stable.
     pub async fn pinned_l1_block_id(&self) -> Result<(u64, BlockId), UpgradeSignalError> {
         let block = self
@@ -96,105 +111,101 @@ impl AlloyUpgradeSignalReader {
         Ok((block.header.number, BlockId::hash(block.header.hash)))
     }
 
-    /// Converts an ABI uint256 timestamp into the node's `u64` timestamp representation.
-    pub fn decode_timestamp(value: U256) -> Result<u64, UpgradeSignalError> {
-        u64::try_from(value).map_err(|_| UpgradeSignalError::timestamp_overflow(value))
+    /// Maps decoded contract schedule entries onto signals for the configured upgrades.
+    ///
+    /// Entries with names unknown to this binary are skipped with a warning: the node cannot
+    /// apply them, and its protocol-version gate rejects any known signal it cannot follow.
+    /// Configured upgrades absent from the contract schedule are omitted rather than cleared, so
+    /// an unregistered upgrade leaves the local activation untouched.
+    pub fn signals_from_entries(
+        entries: Vec<IUpgradeSignal::Upgrade>,
+        upgrade_ids: &[BaseUpgrade],
+        l1_block_number: u64,
+    ) -> Vec<UpgradeSignal> {
+        let mut signals: Vec<UpgradeSignal> = Vec::with_capacity(upgrade_ids.len());
+        for entry in entries {
+            let Some(upgrade_id) = BaseUpgrade::from_contract_fork_name(&entry.name) else {
+                warn!(
+                    target: "upgrade_signal",
+                    name = %entry.name,
+                    activation_timestamp = entry.timestamp,
+                    minimum_protocol_version = %entry.protocolVersion,
+                    "contract schedule contains an upgrade unknown to this binary"
+                );
+                continue;
+            };
+            if !upgrade_ids.contains(&upgrade_id) {
+                continue;
+            }
+            if signals.iter().any(|signal| signal.upgrade_id == upgrade_id) {
+                warn!(
+                    target: "upgrade_signal",
+                    name = %entry.name,
+                    upgrade_id = %upgrade_id.contract_id(),
+                    "contract schedule contains a duplicate entry for an upgrade; keeping the first"
+                );
+                continue;
+            }
+
+            signals.push(UpgradeSignal {
+                upgrade_id,
+                activation_timestamp: entry.timestamp,
+                protocol_version: entry.protocolVersion,
+                l1_block_number,
+            });
+        }
+
+        for upgrade_id in upgrade_ids {
+            if !signals.iter().any(|signal| signal.upgrade_id == *upgrade_id) {
+                debug!(
+                    target: "upgrade_signal",
+                    upgrade_id = %upgrade_id.contract_id(),
+                    "configured upgrade is not registered in the contract schedule; leaving local activation unchanged"
+                );
+            }
+        }
+
+        signals
     }
 
-    /// Reads one upgrade signal using a previously observed L1 block ID.
-    pub async fn read_signal_at_l1_block(
+    /// Reads the full contract schedule and cumulative schedule ID at one pinned L1 block.
+    async fn try_read_schedule(
         &self,
-        upgrade_id: BaseUpgrade,
-        l1_block_number: u64,
-        l1_block: BlockId,
-    ) -> Result<UpgradeSignal, UpgradeSignalError> {
-        let (timestamp_output, version_output) = try_join(
-            self.call_at_block(
-                IUpgradeSignal::getTimestampCall {
-                    upgradeId: upgrade_id.contract_id().to_string(),
-                },
-                l1_block,
-                "getTimestamp failed",
-            ),
-            self.call_at_block(
-                IUpgradeSignal::getProtocolVersionCall {
-                    upgradeId: upgrade_id.contract_id().to_string(),
-                },
-                l1_block,
-                "getProtocolVersion failed",
-            ),
+        upgrade_ids: &[BaseUpgrade],
+    ) -> Result<UpgradeSignalSchedule, UpgradeSignalError> {
+        let (l1_block_number, l1_block) = self.pinned_l1_block_id().await?;
+        let (schedule_output, schedule_id_output) = try_join(
+            self.call_at_block(IUpgradeSignal::getScheduleCall {}, l1_block, "getSchedule failed"),
+            self.call_at_block(IUpgradeSignal::scheduleIdCall {}, l1_block, "scheduleId failed"),
         )
         .await?;
-        let timestamp =
-            IUpgradeSignal::getTimestampCall::abi_decode_returns(timestamp_output.as_ref())
-                .map_err(|error| UpgradeSignalError::decode("getTimestamp decode failed", error))?;
-        let activation_timestamp = Self::decode_timestamp(timestamp)?;
 
-        let protocol_version =
-            IUpgradeSignal::getProtocolVersionCall::abi_decode_returns(version_output.as_ref())
-                .map_err(|error| {
-                    UpgradeSignalError::decode("getProtocolVersion decode failed", error)
-                })?;
+        let entries = IUpgradeSignal::getScheduleCall::abi_decode_returns(schedule_output.as_ref())
+            .map_err(|error| UpgradeSignalError::decode("getSchedule decode failed", error))?;
+        let schedule_id =
+            IUpgradeSignal::scheduleIdCall::abi_decode_returns(schedule_id_output.as_ref())
+                .map_err(|error| UpgradeSignalError::decode("scheduleId decode failed", error))?;
 
-        Ok(UpgradeSignal { upgrade_id, activation_timestamp, protocol_version, l1_block_number })
-    }
-
-    /// Reads the upgrade signal for `upgrade_id`.
-    pub async fn read_signal(
-        &self,
-        upgrade_id: BaseUpgrade,
-    ) -> Result<UpgradeSignal, UpgradeSignalError> {
-        let (l1_block_number, l1_block) = self.pinned_l1_block_id().await?;
-        self.read_signal_at_l1_block(upgrade_id, l1_block_number, l1_block).await
+        let signals = Self::signals_from_entries(entries, upgrade_ids, l1_block_number);
+        Ok(UpgradeSignalSchedule::new(signals).with_schedule_id(schedule_id))
     }
 
     /// Reads the upgrade signal schedule for `upgrade_ids`.
     ///
-    /// Records `l1_read_errors_total` on failure: all upgrade IDs if the L1 block fetch fails,
-    /// only the failing upgrade ID if a per-upgrade contract call fails.
+    /// The whole schedule is read with one `getSchedule` call (plus the pinned block and schedule
+    /// ID), so a failure records `l1_read_errors_total` for every configured upgrade ID.
     pub async fn read_schedule(
         &self,
         upgrade_ids: &[BaseUpgrade],
         metrics_layers: &[UpgradeSignalMetricLayer],
     ) -> Result<UpgradeSignalSchedule, UpgradeSignalError> {
-        let (l1_block_number, l1_block) = match self.pinned_l1_block_id().await {
-            Ok(block) => block,
+        match self.try_read_schedule(upgrade_ids).await {
+            Ok(schedule) => Ok(schedule),
             Err(error) => {
                 UpgradeSignalMetrics::record_l1_read_errors_for_layers(metrics_layers, upgrade_ids);
-                return Err(error);
-            }
-        };
-        let mut signals = Vec::with_capacity(upgrade_ids.len());
-        let mut first_error = None;
-
-        for (upgrade_id, result) in
-            join_all(upgrade_ids.iter().copied().map(|upgrade_id| async move {
-                (
-                    upgrade_id,
-                    self.read_signal_at_l1_block(upgrade_id, l1_block_number, l1_block).await,
-                )
-            }))
-            .await
-        {
-            match result {
-                Ok(signal) => signals.push(signal),
-                Err(error) => {
-                    UpgradeSignalMetrics::record_l1_read_error_for_layers(
-                        metrics_layers,
-                        upgrade_id,
-                    );
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
+                Err(error)
             }
         }
-
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-
-        Ok(UpgradeSignalSchedule::new(signals))
     }
 
     /// Reads the schedule, retrying transient failures with a fixed backoff before giving up.
@@ -229,76 +240,119 @@ impl AlloyUpgradeSignalReader {
         }
     }
 
-    /// Reads the schedule, tolerating per-upgrade failures.
+    /// Reads the schedule, tolerating read failures.
     ///
-    /// Records `l1_read_errors_total` for each upgrade that fails and returns the signals that were
-    /// read successfully. Intended for the live metrics poller, which must not abort the whole
-    /// schedule (or the node) because a single upgrade read failed.
+    /// Records `l1_read_errors_total` for every configured upgrade and returns an empty schedule
+    /// on failure. Intended for the live metrics poller, which must not abort the node because a
+    /// schedule read failed.
     pub async fn read_schedule_tolerant(
         &self,
         upgrade_ids: &[BaseUpgrade],
         metrics_layers: &[UpgradeSignalMetricLayer],
     ) -> UpgradeSignalSchedule {
-        let (l1_block_number, l1_block) = match self.pinned_l1_block_id().await {
-            Ok(block) => block,
+        match self.try_read_schedule(upgrade_ids).await {
+            Ok(schedule) => schedule,
             Err(error) => {
                 UpgradeSignalMetrics::record_l1_read_errors_for_layers(metrics_layers, upgrade_ids);
                 warn!(
                     target: "upgrade_signal",
                     error = %error,
-                    "failed to fetch L1 block for upgrade signal poll"
+                    "failed to read live L1 upgrade signal schedule"
                 );
-                return UpgradeSignalSchedule::default();
-            }
-        };
-        let mut signals = Vec::with_capacity(upgrade_ids.len());
-        for (upgrade_id, result) in
-            join_all(upgrade_ids.iter().copied().map(|upgrade_id| async move {
-                (
-                    upgrade_id,
-                    self.read_signal_at_l1_block(upgrade_id, l1_block_number, l1_block).await,
-                )
-            }))
-            .await
-        {
-            match result {
-                Ok(signal) => signals.push(signal),
-                Err(error) => {
-                    UpgradeSignalMetrics::record_l1_read_error_for_layers(
-                        metrics_layers,
-                        upgrade_id,
-                    );
-                    warn!(
-                        target: "upgrade_signal",
-                        upgrade_id = %upgrade_id.contract_id(),
-                        error = %error,
-                        "failed to read live L1 upgrade signal for upgrade"
-                    );
-                }
+                UpgradeSignalSchedule::default()
             }
         }
-        UpgradeSignalSchedule::new(signals)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::U256;
+    use alloy_primitives::{B256, U256};
 
     use super::*;
 
-    #[test]
-    fn decodes_u64_timestamp() {
-        assert_eq!(AlloyUpgradeSignalReader::decode_timestamp(U256::from(42)).unwrap(), 42);
+    fn entry(name: &str, timestamp: u64, protocol_version: u64) -> IUpgradeSignal::Upgrade {
+        IUpgradeSignal::Upgrade {
+            name: name.to_string(),
+            timestamp,
+            protocolVersion: U256::from(protocol_version),
+            scheduleId: B256::ZERO,
+        }
     }
 
     #[test]
-    fn rejects_timestamp_overflow() {
-        let value = U256::from(u64::MAX) + U256::from(1);
+    fn maps_known_entries_to_signals() {
+        let signals = AlloyUpgradeSignalReader::signals_from_entries(
+            vec![entry("azul", 42, 7), entry("beryl", 0, 8)],
+            &[BaseUpgrade::Azul, BaseUpgrade::Beryl],
+            11,
+        );
 
-        assert!(matches!(
-            AlloyUpgradeSignalReader::decode_timestamp(value).unwrap_err(),
-            UpgradeSignalError::TimestampOverflow(actual) if actual == value
-        ));
+        assert_eq!(
+            signals,
+            vec![
+                UpgradeSignal {
+                    upgrade_id: BaseUpgrade::Azul,
+                    activation_timestamp: 42,
+                    protocol_version: U256::from(7),
+                    l1_block_number: 11,
+                },
+                UpgradeSignal {
+                    upgrade_id: BaseUpgrade::Beryl,
+                    activation_timestamp: 0,
+                    protocol_version: U256::from(8),
+                    l1_block_number: 11,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_unknown_entries() {
+        let signals = AlloyUpgradeSignalReader::signals_from_entries(
+            vec![entry("diamond", 42, 9), entry("azul", 42, 7)],
+            &[BaseUpgrade::Azul, BaseUpgrade::Beryl],
+            11,
+        );
+
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].upgrade_id, BaseUpgrade::Azul);
+    }
+
+    #[test]
+    fn filters_unconfigured_entries() {
+        let signals = AlloyUpgradeSignalReader::signals_from_entries(
+            vec![entry("azul", 42, 7), entry("beryl", 84, 8)],
+            &[BaseUpgrade::Beryl],
+            11,
+        );
+
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].upgrade_id, BaseUpgrade::Beryl);
+    }
+
+    #[test]
+    fn omits_configured_upgrades_absent_from_contract() {
+        let signals = AlloyUpgradeSignalReader::signals_from_entries(
+            vec![entry("azul", 42, 7)],
+            &[BaseUpgrade::Azul, BaseUpgrade::Cobalt],
+            11,
+        );
+
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].upgrade_id, BaseUpgrade::Azul);
+    }
+
+    #[test]
+    fn keeps_first_entry_for_duplicate_upgrade_names() {
+        // "osaka" and "azul" alias the same Base upgrade.
+        let signals = AlloyUpgradeSignalReader::signals_from_entries(
+            vec![entry("azul", 42, 7), entry("osaka", 84, 8)],
+            &[BaseUpgrade::Azul],
+            11,
+        );
+
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].activation_timestamp, 42);
     }
 }
