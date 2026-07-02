@@ -57,7 +57,7 @@ impl UpgradeSignalNodeConfig {
                 self.config.clone(),
                 self.l1_provider.clone(),
                 self.chain_id,
-                self.runtime_validation,
+                self.runtime_validation.clone(),
                 UpgradeSignalMetricLayer::Consensus,
             )
         })

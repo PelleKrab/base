@@ -415,14 +415,31 @@ impl ConsensusNodeArgs {
             && startup_mode.reads_and_applies()
             && signal_config.mode.applies_at_startup()
         {
+            // Startup validates against the pre-apply config so a contract schedule cannot
+            // silently rewrite the statically configured fork history.
+            let startup_validation = if runtime_validation.baseline_activations.is_none() {
+                runtime_validation
+                    .clone()
+                    .with_baseline_activations(cfg.upgrades.contract_activations())
+            } else {
+                runtime_validation.clone()
+            };
             self.apply_initial_upgrade_signal(
                 &mut cfg,
                 signal_config,
-                runtime_validation,
+                startup_validation,
                 upgrade_signal_l1_rpc.as_ref(),
             )
             .await?;
         }
+        // Runtime refreshes validate against the post-apply config: startup-applied contract
+        // activations are the effective schedule a later refresh must not rewrite. Callers that
+        // already applied startup (integrated mode) provide their own post-apply baseline.
+        let runtime_validation = if runtime_validation.baseline_activations.is_none() {
+            runtime_validation.with_baseline_activations(cfg.upgrades.contract_activations())
+        } else {
+            runtime_validation
+        };
 
         info!(
             target: "rollup_node",
@@ -778,7 +795,7 @@ mod tests {
         let validation = UpgradeSignalRuntimeValidation::with_activation_admin_address(None);
         let overrides = ConsensusNodeOverrides::embedded_execution(
             Url::parse("http://localhost:8551").unwrap(),
-            validation,
+            validation.clone(),
             Some(Url::parse("http://localhost:8545").unwrap()),
         );
 

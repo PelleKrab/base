@@ -64,6 +64,9 @@ impl ExecutionUpgradeSignal {
     }
 
     /// Validates that a runtime schedule can be applied to this execution chain spec.
+    ///
+    /// The chain spec's static activations form the retroactive-change baseline, so signals that
+    /// would rewrite an already-activated execution fork are rejected fail-closed.
     pub fn validate_runtime_schedule_for_chain_spec(
         chain_spec: &BaseChainSpec,
         schedule: &UpgradeSignalSchedule,
@@ -71,6 +74,7 @@ impl ExecutionUpgradeSignal {
         UpgradeSignalRuntimeValidation::with_activation_admin_address(
             chain_spec.activation_admin_address,
         )
+        .with_baseline_activations(chain_spec.static_contract_activations())
         .validate_schedule(chain_spec.chain().id(), schedule)?;
 
         Ok(())

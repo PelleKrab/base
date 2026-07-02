@@ -77,17 +77,26 @@ impl SequencerCommand {
                 UpgradeSignalRuntimeValidation::with_activation_admin_address(
                     execution_chain.activation_admin_address,
                 );
+            // Startup validates against the pre-apply rollup config so the contract schedule
+            // cannot silently rewrite statically configured fork history.
+            let startup_baseline = rollup_config.upgrades.contract_activations();
             rollup_args
                 .upgrade_signal
                 .apply_startup_to_sinks(
                     &rollup_args.upgrade_signal_l1_rpc,
                     "integrated sequencer startup",
-                    upgrade_signal_runtime_validation,
+                    upgrade_signal_runtime_validation
+                        .clone()
+                        .with_baseline_activations(startup_baseline),
                     execution_chain.chain().id(),
                     Arc::make_mut(&mut execution_chain),
                     &mut rollup_config,
                 )
                 .await?;
+            // Runtime refreshes validate against the post-apply schedule: startup-applied
+            // contract activations are effective history a later refresh must not rewrite.
+            let upgrade_signal_runtime_validation = upgrade_signal_runtime_validation
+                .with_baseline_activations(rollup_config.upgrades.contract_activations());
 
             if metrics_enabled {
                 CliMetrics::init_rollup_config(&rollup_config);

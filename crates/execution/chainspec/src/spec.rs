@@ -9,7 +9,8 @@ use alloy_primitives::{Address, B256, U256};
 use base_common_chains::{BaseUpgradeExt, ChainConfig, Upgrades};
 use base_common_consensus::Predeploys;
 use base_common_genesis::{
-    BaseUpgrade, RuntimeUpgradeRegistry, UpgradeActivation, UpgradeActivationSink,
+    BaseUpgrade, RuntimeUpgradeRegistry, UpgradeActivation, UpgradeActivationOverrides,
+    UpgradeActivationSink,
 };
 use derive_more::{Constructor, Deref, Into};
 use reth_chainspec::{
@@ -301,6 +302,28 @@ impl BaseChainSpec {
                 UpgradeActivation::Timestamp(timestamp) => ForkCondition::Timestamp(timestamp),
             }
         })
+    }
+
+    /// Returns the static (non-runtime) activation of every contract-backed upgrade tracked by
+    /// the execution hardfork schedule.
+    ///
+    /// Contract-only upgrades (Delta, `PectraBlobSchedule`) are excluded because the execution
+    /// chain spec ignores their signals. Tracked upgrades without a timestamp activation map to
+    /// [`UpgradeActivation::Never`].
+    pub fn static_contract_activations(&self) -> UpgradeActivationOverrides {
+        let mut activations = UpgradeActivationOverrides::new();
+        for upgrade_id in BaseUpgrade::CONTRACT_VARIANTS {
+            if !upgrade_id.is_execution() {
+                continue;
+            }
+            let activation = match self.inner.fork(upgrade_id) {
+                ForkCondition::Timestamp(timestamp) => UpgradeActivation::Timestamp(timestamp),
+                _ => UpgradeActivation::Never,
+            };
+            activations.set_activation(upgrade_id, activation);
+        }
+
+        activations
     }
 
     /// Returns hardforks with runtime overrides materialized into the schedule.

@@ -1,28 +1,49 @@
 //! Runtime upgrade signal validation.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use alloy_primitives::Address;
-use base_common_genesis::BaseUpgrade;
+use base_common_genesis::{
+    BaseUpgrade, RuntimeUpgradeRegistry, UpgradeActivation, UpgradeActivationOverrides,
+};
 
 use crate::{UpgradeSignalError, UpgradeSignalSchedule};
 
 /// Runtime schedule validation context shared by execution and consensus refresh paths.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct UpgradeSignalRuntimeValidation {
     /// Whether positive Beryl signals require an execution activation admin address.
     pub require_activation_admin_for_beryl: bool,
     /// Execution activation admin address for the L2 chain, when known.
     pub activation_admin_address: Option<Address>,
+    /// Baseline activations of the schedule target, keyed by contract upgrade.
+    ///
+    /// Entries cover every upgrade the target applies; [`UpgradeActivation::Never`] marks
+    /// tracked-but-unscheduled upgrades. When present, a signal may not change an upgrade whose
+    /// effective activation (runtime registry override, else baseline) has already passed, and
+    /// may not introduce a non-future activation timestamp. `None` disables this retroactive
+    /// guard and should only be used by contexts that validate against the schedule target
+    /// separately.
+    pub baseline_activations: Option<UpgradeActivationOverrides>,
 }
 
 impl UpgradeSignalRuntimeValidation {
     /// Creates a validation context with execution-specific checks disabled.
     pub const fn disabled() -> Self {
-        Self { require_activation_admin_for_beryl: false, activation_admin_address: None }
+        Self {
+            require_activation_admin_for_beryl: false,
+            activation_admin_address: None,
+            baseline_activations: None,
+        }
     }
 
     /// Creates a validation context that enforces execution activation admin invariants.
     pub const fn with_activation_admin_address(activation_admin_address: Option<Address>) -> Self {
-        Self { require_activation_admin_for_beryl: true, activation_admin_address }
+        Self {
+            require_activation_admin_for_beryl: true,
+            activation_admin_address,
+            baseline_activations: None,
+        }
     }
 
     /// Creates the fail-closed validation context used when no activation admin source is known.
@@ -33,11 +54,30 @@ impl UpgradeSignalRuntimeValidation {
         Self::with_activation_admin_address(None)
     }
 
+    /// Attaches the baseline activations of the schedule target, enabling the retroactive guard.
+    pub fn with_baseline_activations(mut self, baseline: UpgradeActivationOverrides) -> Self {
+        self.baseline_activations = Some(baseline);
+        self
+    }
+
     /// Validates a schedule before it mutates the process-local runtime registry.
     pub fn validate_schedule(
         &self,
         chain_id: u64,
         schedule: &UpgradeSignalSchedule,
+    ) -> Result<(), UpgradeSignalError> {
+        self.validate_schedule_at(chain_id, schedule, Self::current_unix_timestamp())
+    }
+
+    /// Validates a schedule against an explicit wall-clock unix timestamp.
+    ///
+    /// Wall-clock time approximates the L2 head timestamp: L2 block timestamps track real time,
+    /// so an activation timestamp at or before `now` is treated as already effective.
+    pub fn validate_schedule_at(
+        &self,
+        chain_id: u64,
+        schedule: &UpgradeSignalSchedule,
+        now: u64,
     ) -> Result<(), UpgradeSignalError> {
         if self.require_activation_admin_for_beryl
             && !matches!(self.activation_admin_address, Some(address) if address != Address::ZERO)
@@ -49,7 +89,66 @@ impl UpgradeSignalRuntimeValidation {
             return Err(UpgradeSignalError::missing_activation_admin_address(chain_id));
         }
 
+        self.validate_no_retroactive_changes(chain_id, schedule, now)
+    }
+
+    /// Rejects signals that would rewrite fork history for the schedule target.
+    ///
+    /// Two cases are fail-closed here: changing (moving or clearing) the activation of an
+    /// upgrade whose effective activation timestamp has already passed, and introducing an
+    /// activation timestamp that is not in the future. Both would change how blocks at or after
+    /// the affected timestamp are interpreted, diverging restarted or refreshed nodes from the
+    /// rest of the network.
+    fn validate_no_retroactive_changes(
+        &self,
+        chain_id: u64,
+        schedule: &UpgradeSignalSchedule,
+        now: u64,
+    ) -> Result<(), UpgradeSignalError> {
+        let Some(baseline) = &self.baseline_activations else {
+            return Ok(());
+        };
+
+        for signal in &schedule.signals {
+            // Upgrades outside the baseline are not applied by this target, so their signals
+            // cannot rewrite its history.
+            let Some(baseline_activation) = baseline.activation(signal.upgrade_id) else {
+                continue;
+            };
+            let current = RuntimeUpgradeRegistry::activation(chain_id, signal.upgrade_id)
+                .unwrap_or(baseline_activation);
+            let new = UpgradeActivation::from_timestamp(signal.positive_activation_timestamp());
+            if new == current {
+                continue;
+            }
+
+            if let Some(activated_timestamp) = current.timestamp()
+                && activated_timestamp <= now
+            {
+                return Err(UpgradeSignalError::retroactive_upgrade_change(
+                    signal.upgrade_id.contract_id().to_string(),
+                    activated_timestamp,
+                    new.timestamp(),
+                ));
+            }
+
+            if let Some(new_timestamp) = new.timestamp()
+                && new_timestamp <= now
+            {
+                return Err(UpgradeSignalError::retroactive_activation_timestamp(
+                    signal.upgrade_id.contract_id().to_string(),
+                    new_timestamp,
+                    now,
+                ));
+            }
+        }
+
         Ok(())
+    }
+
+    /// Returns the current wall-clock unix timestamp in seconds.
+    fn current_unix_timestamp() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
     }
 }
 
@@ -73,6 +172,21 @@ mod tests {
             protocol_version: U256::from(7),
             l1_block_number: 1,
         }])
+    }
+
+    fn azul_schedule(timestamp: u64) -> UpgradeSignalSchedule {
+        UpgradeSignalSchedule::new(vec![UpgradeSignal {
+            upgrade_id: BaseUpgrade::Azul,
+            activation_timestamp: timestamp,
+            protocol_version: U256::from(7),
+            l1_block_number: 1,
+        }])
+    }
+
+    fn azul_baseline(activation: UpgradeActivation) -> UpgradeActivationOverrides {
+        let mut baseline = UpgradeActivationOverrides::new();
+        baseline.set_activation(BaseUpgrade::Azul, activation);
+        baseline
     }
 
     #[test]
@@ -110,5 +224,114 @@ mod tests {
         let validation = UpgradeSignalRuntimeValidation::with_activation_admin_address(None);
 
         assert!(validation.validate_schedule(1, &beryl_schedule(0)).is_ok());
+    }
+
+    #[test]
+    fn retroactive_guard_is_disabled_without_baseline() {
+        let validation = UpgradeSignalRuntimeValidation::disabled();
+
+        assert!(validation.validate_schedule_at(9_200_000, &azul_schedule(10), 100).is_ok());
+    }
+
+    #[test]
+    fn rejects_clearing_an_activated_upgrade() {
+        let chain_id = 9_200_001;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(azul_baseline(UpgradeActivation::Timestamp(50)));
+
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &azul_schedule(0), 100),
+            Err(UpgradeSignalError::RetroactiveUpgradeChange {
+                activated_timestamp: 50,
+                new_activation: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_moving_an_activated_upgrade() {
+        let chain_id = 9_200_002;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(azul_baseline(UpgradeActivation::Timestamp(50)));
+
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &azul_schedule(200), 100),
+            Err(UpgradeSignalError::RetroactiveUpgradeChange {
+                activated_timestamp: 50,
+                new_activation: Some(200),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_non_future_activation_timestamp() {
+        let chain_id = 9_200_003;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(azul_baseline(UpgradeActivation::Never));
+
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &azul_schedule(100), 100),
+            Err(UpgradeSignalError::RetroactiveActivationTimestamp {
+                new_timestamp: 100,
+                now: 100,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn accepts_unchanged_past_activation() {
+        let chain_id = 9_200_004;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(azul_baseline(UpgradeActivation::Timestamp(50)));
+
+        assert!(validation.validate_schedule_at(chain_id, &azul_schedule(50), 100).is_ok());
+    }
+
+    #[test]
+    fn accepts_future_changes_to_pending_upgrade() {
+        let chain_id = 9_200_005;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(azul_baseline(UpgradeActivation::Timestamp(500)));
+
+        // Moving, and clearing, an activation that is still in the future is allowed.
+        assert!(validation.validate_schedule_at(chain_id, &azul_schedule(600), 100).is_ok());
+        assert!(validation.validate_schedule_at(chain_id, &azul_schedule(0), 100).is_ok());
+    }
+
+    #[test]
+    fn skips_upgrades_outside_the_baseline() {
+        let chain_id = 9_200_006;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(UpgradeActivationOverrides::new());
+
+        // A retroactive Azul signal is ignored because this target does not track Azul.
+        assert!(validation.validate_schedule_at(chain_id, &azul_schedule(10), 100).is_ok());
+    }
+
+    #[test]
+    fn registry_override_takes_precedence_over_baseline() {
+        let chain_id = 9_200_007;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        RuntimeUpgradeRegistry::set_activation_timestamp(chain_id, BaseUpgrade::Azul, 50);
+        let validation = UpgradeSignalRuntimeValidation::disabled()
+            .with_baseline_activations(azul_baseline(UpgradeActivation::Never));
+
+        // The registry says Azul activated at 50, so clearing it is retroactive even though the
+        // baseline never scheduled it.
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &azul_schedule(0), 100),
+            Err(UpgradeSignalError::RetroactiveUpgradeChange { activated_timestamp: 50, .. })
+        ));
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
     }
 }

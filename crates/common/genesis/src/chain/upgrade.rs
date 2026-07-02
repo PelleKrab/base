@@ -601,6 +601,19 @@ impl UpgradeConfig {
         }
     }
 
+    /// Returns the activation of every contract-backed upgrade tracked by this config.
+    ///
+    /// Unscheduled upgrades map to [`UpgradeActivation::Never`] so callers can distinguish
+    /// "tracked but not scheduled" from "not tracked by this target".
+    pub fn contract_activations(&self) -> UpgradeActivationOverrides {
+        let mut activations = UpgradeActivationOverrides::new();
+        for upgrade_id in BaseUpgrade::CONTRACT_VARIANTS {
+            activations.set_activation(upgrade_id, self.activation(upgrade_id));
+        }
+
+        activations
+    }
+
     /// Returns an iterator of upgrade names -> their activation times (if scheduled.)
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, Option<u64>)> {
         [

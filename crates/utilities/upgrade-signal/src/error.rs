@@ -47,6 +47,30 @@ pub enum UpgradeSignalError {
         /// L2 chain ID whose runtime schedule was validated.
         chain_id: u64,
     },
+    /// A signal would change the activation of an upgrade that has already activated.
+    #[error(
+        "upgrade signal for {upgrade_id} would retroactively change an upgrade activated at {activated_timestamp} (new activation: {new_activation:?})"
+    )]
+    RetroactiveUpgradeChange {
+        /// Upgrade ID whose activation would be rewritten.
+        upgrade_id: String,
+        /// Effective activation timestamp that already passed.
+        activated_timestamp: u64,
+        /// Activation timestamp signaled by the contract, `None` for a clear.
+        new_activation: Option<u64>,
+    },
+    /// A signal introduces an activation timestamp that is not in the future.
+    #[error(
+        "upgrade signal for {upgrade_id} sets a non-future activation timestamp {new_timestamp} (current time: {now})"
+    )]
+    RetroactiveActivationTimestamp {
+        /// Upgrade ID whose signaled activation is not in the future.
+        upgrade_id: String,
+        /// Activation timestamp signaled by the contract.
+        new_timestamp: u64,
+        /// Wall-clock unix timestamp used for validation.
+        now: u64,
+    },
 }
 
 impl UpgradeSignalError {
@@ -86,5 +110,23 @@ impl UpgradeSignalError {
     /// Creates a missing activation admin address error.
     pub const fn missing_activation_admin_address(chain_id: u64) -> Self {
         Self::MissingActivationAdminAddress { chain_id }
+    }
+
+    /// Creates a retroactive upgrade change error.
+    pub const fn retroactive_upgrade_change(
+        upgrade_id: String,
+        activated_timestamp: u64,
+        new_activation: Option<u64>,
+    ) -> Self {
+        Self::RetroactiveUpgradeChange { upgrade_id, activated_timestamp, new_activation }
+    }
+
+    /// Creates a retroactive activation timestamp error.
+    pub const fn retroactive_activation_timestamp(
+        upgrade_id: String,
+        new_timestamp: u64,
+        now: u64,
+    ) -> Self {
+        Self::RetroactiveActivationTimestamp { upgrade_id, new_timestamp, now }
     }
 }
