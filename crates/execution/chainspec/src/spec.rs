@@ -289,7 +289,13 @@ impl BaseChainSpec {
     }
 
     /// Returns the runtime-aware activation condition for a hardfork.
+    ///
+    /// This is the execution fork-check hot path: when the chain has no runtime overrides (the
+    /// common case), it resolves against the static schedule without any allocation.
     pub fn fork<H: Hardfork>(&self, fork: H) -> ForkCondition {
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.fork(fork);
+        }
         self.runtime_fork_condition(&fork).unwrap_or_else(|| self.inner.fork(fork))
     }
 
@@ -349,9 +355,34 @@ impl BaseChainSpec {
         inner
     }
 
+    /// Returns the runtime chain spec without the genesis allocation.
+    ///
+    /// Fork-ID, base-fee, and blob-parameter queries only read the hardfork schedule, the sealed
+    /// genesis header, and fee/blob parameters — never the genesis state — so this skips cloning
+    /// the genesis allocation, which dominates the cost of
+    /// [`runtime_chain_spec`](Self::runtime_chain_spec) and is far too expensive for per-block
+    /// call sites.
+    pub fn runtime_chain_spec_without_genesis(&self) -> ChainSpec {
+        ChainSpec {
+            chain: self.inner.chain,
+            genesis: Genesis::default(),
+            genesis_header: self.inner.genesis_header.clone(),
+            paris_block_and_final_difficulty: self.inner.paris_block_and_final_difficulty,
+            hardforks: self.runtime_hardforks(),
+            deposit_contract: self.inner.deposit_contract,
+            base_fee_params: self.inner.base_fee_params.clone(),
+            prune_delete_limit: self.inner.prune_delete_limit,
+            blob_params: self.inner.blob_params.clone(),
+        }
+    }
+
     /// Get an iterator of all hardforks with runtime-aware activation conditions.
     pub fn forks_iter(&self) -> impl Iterator<Item = (&dyn Hardfork, ForkCondition)> {
-        self.inner.forks_iter().map(|(fork, condition)| {
+        let has_overrides = RuntimeUpgradeRegistry::has_overrides(self.chain().id());
+        self.inner.forks_iter().map(move |(fork, condition)| {
+            if !has_overrides {
+                return (fork, condition);
+            }
             let condition = self.runtime_fork_condition(fork).unwrap_or(condition);
             (fork, condition)
         })
@@ -359,22 +390,34 @@ impl BaseChainSpec {
 
     /// Returns the runtime-aware fork ID for the given head.
     pub fn fork_id(&self, head: &Head) -> ForkId {
-        self.runtime_chain_spec().fork_id(head)
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.fork_id(head);
+        }
+        self.runtime_chain_spec_without_genesis().fork_id(head)
     }
 
     /// Returns the runtime-aware fork ID for the latest fork.
     pub fn latest_fork_id(&self) -> ForkId {
-        self.runtime_chain_spec().latest_fork_id()
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.latest_fork_id();
+        }
+        self.runtime_chain_spec_without_genesis().latest_fork_id()
     }
 
     /// Creates a runtime-aware fork filter for the block described by `head`.
     pub fn fork_filter(&self, head: Head) -> ForkFilter {
-        self.runtime_chain_spec().fork_filter(head)
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.fork_filter(head);
+        }
+        self.runtime_chain_spec_without_genesis().fork_filter(head)
     }
 
     /// Returns the runtime-aware fork ID for the given hardfork.
     pub fn hardfork_fork_id<HF: Hardfork + Clone>(&self, fork: HF) -> Option<ForkId> {
-        self.runtime_chain_spec().hardfork_fork_id(fork)
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.hardfork_fork_id(fork);
+        }
+        self.runtime_chain_spec_without_genesis().hardfork_fork_id(fork)
     }
 
     /// Recomputes the sealed genesis header from the current genesis and hardfork schedule.
@@ -560,11 +603,17 @@ impl EthChainSpec for BaseChainSpec {
     }
 
     fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
-        self.runtime_chain_spec().base_fee_params_at_timestamp(timestamp)
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.base_fee_params_at_timestamp(timestamp);
+        }
+        self.runtime_chain_spec_without_genesis().base_fee_params_at_timestamp(timestamp)
     }
 
     fn blob_params_at_timestamp(&self, timestamp: u64) -> Option<BlobParams> {
-        self.runtime_chain_spec().blob_params_at_timestamp(timestamp)
+        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            return self.inner.blob_params_at_timestamp(timestamp);
+        }
+        self.runtime_chain_spec_without_genesis().blob_params_at_timestamp(timestamp)
     }
 
     fn deposit_contract(&self) -> Option<&DepositContract> {
@@ -613,8 +662,10 @@ impl EthChainSpec for BaseChainSpec {
             compute_jovian_base_fee(self, parent, target_timestamp).ok()
         } else if Upgrades::is_holocene_active_at_timestamp(self, parent.timestamp()) {
             decode_holocene_base_fee(self, parent, target_timestamp).ok()
+        } else if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
+            self.inner.next_block_base_fee(parent, target_timestamp)
         } else {
-            self.runtime_chain_spec().next_block_base_fee(parent, target_timestamp)
+            self.runtime_chain_spec_without_genesis().next_block_base_fee(parent, target_timestamp)
         }
     }
 }
@@ -629,15 +680,15 @@ impl Hardforks for BaseChainSpec {
     }
 
     fn fork_id(&self, head: &Head) -> ForkId {
-        self.runtime_chain_spec().fork_id(head)
+        Self::fork_id(self, head)
     }
 
     fn latest_fork_id(&self) -> ForkId {
-        self.runtime_chain_spec().latest_fork_id()
+        Self::latest_fork_id(self)
     }
 
     fn fork_filter(&self, head: Head) -> ForkFilter {
-        self.runtime_chain_spec().fork_filter(head)
+        Self::fork_filter(self, head)
     }
 }
 
@@ -896,6 +947,30 @@ mod tests {
         assert_eq!(spec.fork(EthereumHardfork::Osaka), ForkCondition::Never);
         assert_eq!(spec.fork(BaseUpgrade::Azul), ForkCondition::Never);
         assert_eq!(spec.fork(BaseUpgrade::Cobalt), ForkCondition::Never);
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    #[test]
+    fn runtime_chain_spec_without_genesis_matches_full_runtime_spec() {
+        let chain_id = 9_100_010;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let spec = BaseChainSpecBuilder::default()
+            .chain(Chain::from_id(chain_id))
+            .genesis(Genesis::default())
+            .with_fork(EthereumHardfork::Osaka, ForkCondition::Never)
+            .with_fork(BaseUpgrade::Azul, ForkCondition::Never)
+            .build();
+        RuntimeUpgradeRegistry::set_activation_timestamp(chain_id, BaseUpgrade::Azul, 42);
+
+        let full = spec.runtime_chain_spec();
+        let lite = spec.runtime_chain_spec_without_genesis();
+        let head = Head { number: 0, timestamp: 41, ..Default::default() };
+
+        assert_eq!(lite.fork_id(&head), full.fork_id(&head));
+        assert_eq!(lite.latest_fork_id(), full.latest_fork_id());
+        assert_eq!(lite.base_fee_params_at_timestamp(43), full.base_fee_params_at_timestamp(43));
+        assert_eq!(lite.blob_params_at_timestamp(43), full.blob_params_at_timestamp(43));
 
         RuntimeUpgradeRegistry::clear_chain(chain_id);
     }

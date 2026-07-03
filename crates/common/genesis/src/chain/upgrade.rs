@@ -211,26 +211,59 @@ impl BaseUpgrade {
         }
     }
 
+    /// Alias table mapping normalized fork names to contract-backed upgrades.
+    const CONTRACT_FORK_ALIASES: &'static [(&'static str, Self)] = &[
+        ("regolith", Self::Regolith),
+        ("shanghai", Self::Canyon),
+        ("canyon", Self::Canyon),
+        ("delta", Self::Delta),
+        ("cancun", Self::Ecotone),
+        ("ecotone", Self::Ecotone),
+        ("fjord", Self::Fjord),
+        ("granite", Self::Granite),
+        ("holocene", Self::Holocene),
+        ("pectrablobschedule", Self::PectraBlobSchedule),
+        ("prague", Self::Isthmus),
+        ("isthmus", Self::Isthmus),
+        ("jovian", Self::Jovian),
+        ("osaka", Self::Azul),
+        ("azul", Self::Azul),
+        ("baseazul", Self::Azul),
+        ("v1", Self::Azul),
+        ("beryl", Self::Beryl),
+        ("baseberyl", Self::Beryl),
+        ("v2", Self::Beryl),
+        ("cobalt", Self::Cobalt),
+        ("basecobalt", Self::Cobalt),
+        ("v3", Self::Cobalt),
+    ];
+
     /// Returns the contract-backed upgrade represented by an execution, Base, or contract alias
     /// name. Returns `None` for unknown names and for non-contract-backed upgrades (Bedrock).
+    ///
+    /// Matching is allocation-free because this runs on the execution fork-check hot path.
     pub fn from_contract_fork_name(name: &str) -> Option<Self> {
-        let upgrade = match Self::normalized_hardfork_id(name).as_str() {
-            "regolith" => Self::Regolith,
-            "shanghai" | "canyon" => Self::Canyon,
-            "delta" => Self::Delta,
-            "cancun" | "ecotone" => Self::Ecotone,
-            "fjord" => Self::Fjord,
-            "granite" => Self::Granite,
-            "holocene" => Self::Holocene,
-            "pectrablobschedule" => Self::PectraBlobSchedule,
-            "prague" | "isthmus" => Self::Isthmus,
-            "jovian" => Self::Jovian,
-            "osaka" | "azul" | "baseazul" | "v1" => Self::Azul,
-            "beryl" | "baseberyl" | "v2" => Self::Beryl,
-            "cobalt" | "basecobalt" | "v3" => Self::Cobalt,
-            _ => return None,
-        };
-        Some(upgrade)
+        Self::CONTRACT_FORK_ALIASES
+            .iter()
+            .find(|(alias, _)| Self::fork_name_matches(name, alias))
+            .map(|(_, upgrade)| *upgrade)
+    }
+
+    /// Compares a fork name against a normalized (lowercase, separator-free) alias, ignoring
+    /// case, whitespace, `_`, and `-` in `name` without allocating.
+    pub fn fork_name_matches(name: &str, normalized_alias: &str) -> bool {
+        let mut name_bytes = name
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace() && !matches!(b, b'_' | b'-'))
+            .map(|b| b.to_ascii_lowercase());
+        let mut alias_bytes = normalized_alias.bytes();
+        loop {
+            match (name_bytes.next(), alias_bytes.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) if a == b => {}
+                _ => return false,
+            }
+        }
     }
 
     /// Normalizes a contract upgrade ID for matching (lowercase, stripping whitespace, `_`, `-`).
@@ -409,6 +442,14 @@ impl RuntimeUpgradeRegistry {
     /// Returns all runtime activation overrides for a chain.
     pub fn overrides(chain_id: u64) -> Option<UpgradeActivationOverrides> {
         Self::read_registry().get(&chain_id).map(|state| state.overrides.clone())
+    }
+
+    /// Returns true if any runtime activation override is set for a chain.
+    ///
+    /// This is the cheap fast-path check for fork resolution: when it returns false, callers can
+    /// use their static schedule without cloning or materializing runtime state.
+    pub fn has_overrides(chain_id: u64) -> bool {
+        Self::read_registry().get(&chain_id).is_some_and(|state| !state.overrides.is_empty())
     }
 
     /// Returns the L1 block number of the last schedule replace for a chain.
