@@ -89,7 +89,8 @@ impl UpgradeSignalRuntimeValidation {
             return Err(UpgradeSignalError::missing_activation_admin_address(chain_id));
         }
 
-        self.validate_no_retroactive_changes(chain_id, schedule, now)
+        self.validate_no_retroactive_changes(chain_id, schedule, now)?;
+        self.validate_fork_ladder_monotonicity(chain_id, schedule)
     }
 
     /// Rejects signals that would rewrite fork history for the schedule target.
@@ -140,6 +141,77 @@ impl UpgradeSignalRuntimeValidation {
                     new_timestamp,
                     now,
                 ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Rejects schedules whose effective activations are out of fork-ladder order.
+    ///
+    /// Consensus fork checks cascade (a later active fork implies its predecessors), while
+    /// execution fork conditions are independent, so an execution-ladder upgrade that activates
+    /// before one of its predecessors — or while a predecessor is unscheduled — makes the two
+    /// layers disagree about which forks are active. The check compares the post-apply effective
+    /// activation (signal, else runtime registry override, else baseline) of every
+    /// contract-backed execution upgrade the target tracks, in ladder order.
+    fn validate_fork_ladder_monotonicity(
+        &self,
+        chain_id: u64,
+        schedule: &UpgradeSignalSchedule,
+    ) -> Result<(), UpgradeSignalError> {
+        let Some(baseline) = &self.baseline_activations else {
+            return Ok(());
+        };
+        // Only police the ladder when the schedule actually touches it; the static config is not
+        // this validation's responsibility.
+        if !schedule.signals.iter().any(|signal| signal.upgrade_id.is_execution()) {
+            return Ok(());
+        }
+
+        let mut previous_scheduled: Option<(BaseUpgrade, u64)> = None;
+        let mut previous_unscheduled: Option<BaseUpgrade> = None;
+        for upgrade_id in BaseUpgrade::CONTRACT_VARIANTS {
+            if !upgrade_id.is_execution() {
+                continue;
+            }
+            // Upgrades outside the baseline are not applied by this target.
+            let Some(baseline_activation) = baseline.activation(upgrade_id) else {
+                continue;
+            };
+            let effective = schedule
+                .signals
+                .iter()
+                .find(|signal| signal.upgrade_id == upgrade_id)
+                .map(|signal| {
+                    UpgradeActivation::from_timestamp(signal.positive_activation_timestamp())
+                })
+                .or_else(|| RuntimeUpgradeRegistry::activation(chain_id, upgrade_id))
+                .unwrap_or(baseline_activation);
+
+            match effective.timestamp() {
+                Some(timestamp) => {
+                    if let Some(unscheduled) = previous_unscheduled {
+                        return Err(UpgradeSignalError::non_monotonic_schedule(
+                            upgrade_id.contract_id().to_string(),
+                            timestamp,
+                            unscheduled.contract_id().to_string(),
+                            None,
+                        ));
+                    }
+                    if let Some((previous_id, previous_timestamp)) = previous_scheduled
+                        && timestamp < previous_timestamp
+                    {
+                        return Err(UpgradeSignalError::non_monotonic_schedule(
+                            upgrade_id.contract_id().to_string(),
+                            timestamp,
+                            previous_id.contract_id().to_string(),
+                            Some(previous_timestamp),
+                        ));
+                    }
+                    previous_scheduled = Some((upgrade_id, timestamp));
+                }
+                None => previous_unscheduled = Some(upgrade_id),
             }
         }
 
@@ -315,6 +387,74 @@ mod tests {
 
         // A retroactive Azul signal is ignored because this target does not track Azul.
         assert!(validation.validate_schedule_at(chain_id, &azul_schedule(10), 100).is_ok());
+    }
+
+    fn ladder_baseline(
+        azul: UpgradeActivation,
+        beryl: UpgradeActivation,
+    ) -> UpgradeActivationOverrides {
+        let mut baseline = UpgradeActivationOverrides::new();
+        baseline.set_activation(BaseUpgrade::Azul, azul);
+        baseline.set_activation(BaseUpgrade::Beryl, beryl);
+        baseline
+    }
+
+    fn beryl_only_schedule(timestamp: u64) -> UpgradeSignalSchedule {
+        UpgradeSignalSchedule::new(vec![UpgradeSignal {
+            upgrade_id: BaseUpgrade::Beryl,
+            activation_timestamp: timestamp,
+            protocol_version: U256::from(7),
+            l1_block_number: 1,
+        }])
+    }
+
+    #[test]
+    fn rejects_activation_before_earlier_fork() {
+        let chain_id = 9_200_010;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled().with_baseline_activations(
+            ladder_baseline(UpgradeActivation::Timestamp(500), UpgradeActivation::Never),
+        );
+
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &beryl_only_schedule(400), 100),
+            Err(UpgradeSignalError::NonMonotonicSchedule {
+                activation_timestamp: 400,
+                previous_activation_timestamp: Some(500),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_activation_while_earlier_fork_is_unscheduled() {
+        let chain_id = 9_200_011;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled().with_baseline_activations(
+            ladder_baseline(UpgradeActivation::Never, UpgradeActivation::Never),
+        );
+
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &beryl_only_schedule(400), 100),
+            Err(UpgradeSignalError::NonMonotonicSchedule {
+                activation_timestamp: 400,
+                previous_activation_timestamp: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn accepts_ordered_ladder_activations() {
+        let chain_id = 9_200_012;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let validation = UpgradeSignalRuntimeValidation::disabled().with_baseline_activations(
+            ladder_baseline(UpgradeActivation::Timestamp(300), UpgradeActivation::Never),
+        );
+
+        // Later-or-equal activations along the ladder are fine.
+        assert!(validation.validate_schedule_at(chain_id, &beryl_only_schedule(400), 100).is_ok());
+        assert!(validation.validate_schedule_at(chain_id, &beryl_only_schedule(300), 100).is_ok());
     }
 
     #[test]

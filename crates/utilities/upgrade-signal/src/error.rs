@@ -66,6 +66,20 @@ pub enum UpgradeSignalError {
         /// Wall-clock unix timestamp used for validation.
         now: u64,
     },
+    /// A schedule would activate an upgrade out of fork-ladder order.
+    #[error(
+        "upgrade signal schedule is not monotonic: {upgrade_id} would activate at {activation_timestamp} but the earlier upgrade {previous_upgrade_id} activates at {previous_activation_timestamp:?}"
+    )]
+    NonMonotonicSchedule {
+        /// Upgrade ID whose effective activation is out of order.
+        upgrade_id: String,
+        /// Effective activation timestamp of the out-of-order upgrade.
+        activation_timestamp: u64,
+        /// Earlier fork-ladder upgrade the activation conflicts with.
+        previous_upgrade_id: String,
+        /// Effective activation of the earlier upgrade, `None` when unscheduled.
+        previous_activation_timestamp: Option<u64>,
+    },
 }
 
 impl UpgradeSignalError {
@@ -118,5 +132,20 @@ impl UpgradeSignalError {
         now: u64,
     ) -> Self {
         Self::RetroactiveActivationTimestamp { upgrade_id, new_timestamp, now }
+    }
+
+    /// Creates a non-monotonic schedule error.
+    pub const fn non_monotonic_schedule(
+        upgrade_id: String,
+        activation_timestamp: u64,
+        previous_upgrade_id: String,
+        previous_activation_timestamp: Option<u64>,
+    ) -> Self {
+        Self::NonMonotonicSchedule {
+            upgrade_id,
+            activation_timestamp,
+            previous_upgrade_id,
+            previous_activation_timestamp,
+        }
     }
 }
