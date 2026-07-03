@@ -66,6 +66,18 @@ pub enum UpgradeSignalError {
         /// Wall-clock unix timestamp used for validation.
         now: u64,
     },
+    /// A schedule replace was rejected because a newer schedule was already applied.
+    #[error(
+        "stale upgrade signal schedule for chain {chain_id}: read at L1 block {attempted_l1_block} but block {applied_l1_block} already applied"
+    )]
+    StaleSchedule {
+        /// L2 chain ID whose registry replace was rejected.
+        chain_id: u64,
+        /// L1 block number the rejected schedule was read at.
+        attempted_l1_block: u64,
+        /// L1 block number of the schedule already applied.
+        applied_l1_block: u64,
+    },
     /// A schedule would activate an upgrade out of fork-ladder order.
     #[error(
         "upgrade signal schedule is not monotonic: {upgrade_id} would activate at {activation_timestamp} but the earlier upgrade {previous_upgrade_id} activates at {previous_activation_timestamp:?}"
@@ -132,6 +144,15 @@ impl UpgradeSignalError {
         now: u64,
     ) -> Self {
         Self::RetroactiveActivationTimestamp { upgrade_id, new_timestamp, now }
+    }
+
+    /// Creates a stale schedule error from a rejected registry write.
+    pub const fn stale_schedule(stale: base_common_genesis::StaleRuntimeUpgradeWrite) -> Self {
+        Self::StaleSchedule {
+            chain_id: stale.chain_id,
+            attempted_l1_block: stale.attempted_l1_block,
+            applied_l1_block: stale.applied_l1_block,
+        }
     }
 
     /// Creates a non-monotonic schedule error.

@@ -101,10 +101,24 @@ impl ExecutionUpgradeSignal {
                         None::<()>,
                     ));
                 }
-                let summary = UpgradeSignalRuntimeApplier::apply_schedule(
+                let summary = match UpgradeSignalRuntimeApplier::apply_schedule(
                     refresher.refresher.chain_id,
                     &schedule,
-                );
+                ) {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        warn!(
+                            target: "upgrade_signal",
+                            error = %error,
+                            "rejected stale execution runtime upgrade signal"
+                        );
+                        return Err(ErrorObject::owned(
+                            -32006,
+                            "stale upgrade signal schedule",
+                            None::<()>,
+                        ));
+                    }
+                };
                 info!(
                     target: "upgrade_signal",
                     chain_id = summary.chain_id,

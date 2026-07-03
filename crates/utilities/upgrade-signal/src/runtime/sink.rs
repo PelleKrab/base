@@ -4,13 +4,18 @@ use base_common_genesis::{
 };
 
 use super::{UpgradeSignalApplyAction, UpgradeSignalApplyChange, UpgradeSignalApplySummary};
-use crate::UpgradeSignalSchedule;
+use crate::{UpgradeSignalError, UpgradeSignalSchedule};
 
 /// Upgrade activation sink backed by the process-local runtime registry for one chain.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeRegistrySink {
     /// L2 chain ID whose runtime upgrade view is mutated.
     pub chain_id: u64,
+    /// L1 block number the applied schedule was read at, when known.
+    ///
+    /// When set, the registry rejects the replace if a schedule from a newer L1 block was
+    /// already applied, so overlapping refreshes cannot regress to older contract state.
+    pub l1_block_number: Option<u64>,
     /// Buffered updates to apply to the runtime registry at finalize time.
     pub updates: UpgradeActivationOverrides,
 }
@@ -18,12 +23,18 @@ pub struct RuntimeRegistrySink {
 impl RuntimeRegistrySink {
     /// Creates a runtime registry sink for one chain.
     pub const fn new(chain_id: u64) -> Self {
-        Self { chain_id, updates: UpgradeActivationOverrides::new() }
+        Self { chain_id, l1_block_number: None, updates: UpgradeActivationOverrides::new() }
+    }
+
+    /// Sets the L1 block number the applied schedule was read at.
+    pub const fn with_l1_block_number(mut self, l1_block_number: Option<u64>) -> Self {
+        self.l1_block_number = l1_block_number;
+        self
     }
 }
 
 impl UpgradeActivationSink for RuntimeRegistrySink {
-    type Error = core::convert::Infallible;
+    type Error = UpgradeSignalError;
 
     fn apply_activation(
         &mut self,
@@ -39,10 +50,17 @@ impl UpgradeActivationSink for RuntimeRegistrySink {
 
         // The runtime registry mirrors the latest authoritative L1 schedule for this chain, so a
         // refresh replaces the chain's entire override set instead of merging into prior state.
-        if updates.is_empty() {
-            RuntimeUpgradeRegistry::clear_chain(self.chain_id);
-        } else {
-            RuntimeUpgradeRegistry::replace_overrides(self.chain_id, updates);
+        match self.l1_block_number {
+            Some(l1_block_number) => {
+                RuntimeUpgradeRegistry::try_replace_overrides(
+                    self.chain_id,
+                    updates,
+                    l1_block_number,
+                )
+                .map_err(UpgradeSignalError::stale_schedule)?;
+            }
+            None if updates.is_empty() => RuntimeUpgradeRegistry::clear_chain(self.chain_id),
+            None => RuntimeUpgradeRegistry::replace_overrides(self.chain_id, updates),
         }
 
         Ok(())
@@ -100,13 +118,16 @@ impl UpgradeSignalRuntimeApplier {
     }
 
     /// Applies a schedule to the runtime upgrade registry for one chain.
+    ///
+    /// The replace is pinned to the schedule's L1 read block; a schedule older than the last
+    /// applied one is rejected with [`UpgradeSignalError::StaleSchedule`].
     pub fn apply_schedule(
         chain_id: u64,
         schedule: &UpgradeSignalSchedule,
-    ) -> UpgradeSignalApplySummary {
-        let mut sink = RuntimeRegistrySink::new(chain_id);
+    ) -> Result<UpgradeSignalApplySummary, UpgradeSignalError> {
+        let l1_block_number = schedule.signals.iter().map(|signal| signal.l1_block_number).max();
+        let mut sink = RuntimeRegistrySink::new(chain_id).with_l1_block_number(l1_block_number);
         Self::apply_schedule_to_sink(chain_id, schedule, &mut sink)
-            .unwrap_or_else(|never| match never {})
     }
 }
 
@@ -146,7 +167,8 @@ mod tests {
                 (BaseUpgrade::Beryl, 0),
                 (BaseUpgrade::Cobalt, 10),
             ]),
-        );
+        )
+        .unwrap();
 
         assert_eq!(summary.applied_upgrades, 2);
         assert_eq!(summary.cleared_upgrades, 1);
@@ -227,6 +249,78 @@ mod tests {
             RuntimeUpgradeRegistry::activation(chain_id, BaseUpgrade::Azul),
             Some(UpgradeActivation::Timestamp(42))
         );
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    fn schedule_at_block(
+        signals: &[(BaseUpgrade, u64)],
+        l1_block_number: u64,
+    ) -> crate::UpgradeSignalSchedule {
+        crate::UpgradeSignalSchedule::new(
+            signals
+                .iter()
+                .map(|(upgrade_id, activation_timestamp)| crate::UpgradeSignal {
+                    upgrade_id: *upgrade_id,
+                    activation_timestamp: *activation_timestamp,
+                    protocol_version: U256::from(7),
+                    l1_block_number,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn apply_schedule_rejects_stale_l1_block() {
+        let chain_id = 9_000_010;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+
+        UpgradeSignalRuntimeApplier::apply_schedule(
+            chain_id,
+            &schedule_at_block(&[(BaseUpgrade::Azul, 42)], 20),
+        )
+        .unwrap();
+
+        let error = UpgradeSignalRuntimeApplier::apply_schedule(
+            chain_id,
+            &schedule_at_block(&[(BaseUpgrade::Azul, 84)], 19),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            crate::UpgradeSignalError::StaleSchedule {
+                attempted_l1_block: 19,
+                applied_l1_block: 20,
+                ..
+            }
+        ));
+        // The newer schedule stays applied.
+        assert_eq!(
+            RuntimeUpgradeRegistry::activation(chain_id, BaseUpgrade::Azul),
+            Some(UpgradeActivation::Timestamp(42))
+        );
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    #[test]
+    fn apply_schedule_accepts_same_l1_block() {
+        let chain_id = 9_000_011;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+
+        UpgradeSignalRuntimeApplier::apply_schedule(
+            chain_id,
+            &schedule_at_block(&[(BaseUpgrade::Azul, 42)], 20),
+        )
+        .unwrap();
+        UpgradeSignalRuntimeApplier::apply_schedule(
+            chain_id,
+            &schedule_at_block(&[(BaseUpgrade::Azul, 42)], 20),
+        )
+        .unwrap();
+
+        assert_eq!(RuntimeUpgradeRegistry::last_applied_l1_block(chain_id), Some(20));
 
         RuntimeUpgradeRegistry::clear_chain(chain_id);
     }

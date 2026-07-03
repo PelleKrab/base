@@ -338,6 +338,39 @@ impl UpgradeActivationOverrides {
     }
 }
 
+/// Runtime upgrade state tracked for one chain.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+struct ChainRuntimeUpgrades {
+    /// Runtime activation overrides.
+    overrides: UpgradeActivationOverrides,
+    /// L1 block number of the last schedule replace, `None` when only per-item writes occurred.
+    applied_l1_block: Option<u64>,
+}
+
+/// A rejected runtime upgrade registry replace that was pinned to an older L1 block than the
+/// schedule already applied for the chain.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct StaleRuntimeUpgradeWrite {
+    /// L2 chain ID whose registry write was rejected.
+    pub chain_id: u64,
+    /// L1 block number the rejected schedule was read at.
+    pub attempted_l1_block: u64,
+    /// L1 block number of the schedule already applied.
+    pub applied_l1_block: u64,
+}
+
+impl Display for StaleRuntimeUpgradeWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "stale runtime upgrade write for chain {}: read at L1 block {} but block {} already applied",
+            self.chain_id, self.attempted_l1_block, self.applied_l1_block
+        )
+    }
+}
+
+impl core::error::Error for StaleRuntimeUpgradeWrite {}
+
 /// Process-local runtime upgrade activation registry.
 ///
 /// The runtime upgrade signal treats the L1 contract as the authoritative source for these
@@ -351,34 +384,73 @@ pub struct RuntimeUpgradeRegistry;
 
 impl RuntimeUpgradeRegistry {
     /// Returns the global runtime upgrade activation registry.
-    fn registry() -> &'static RwLock<BTreeMap<u64, UpgradeActivationOverrides>> {
-        static REGISTRY: Once<RwLock<BTreeMap<u64, UpgradeActivationOverrides>>> = Once::new();
+    fn registry() -> &'static RwLock<BTreeMap<u64, ChainRuntimeUpgrades>> {
+        static REGISTRY: Once<RwLock<BTreeMap<u64, ChainRuntimeUpgrades>>> = Once::new();
         REGISTRY.call_once(|| RwLock::new(BTreeMap::new()))
     }
 
     /// Returns a registry read guard.
-    fn read_registry() -> RwLockReadGuard<'static, BTreeMap<u64, UpgradeActivationOverrides>> {
+    fn read_registry() -> RwLockReadGuard<'static, BTreeMap<u64, ChainRuntimeUpgrades>> {
         Self::registry().read()
     }
 
     /// Returns a registry write guard.
-    fn write_registry() -> RwLockWriteGuard<'static, BTreeMap<u64, UpgradeActivationOverrides>> {
+    fn write_registry() -> RwLockWriteGuard<'static, BTreeMap<u64, ChainRuntimeUpgrades>> {
         Self::registry().write()
     }
 
     /// Returns the runtime activation override for a chain and contract upgrade ID.
     pub fn activation(chain_id: u64, upgrade_id: BaseUpgrade) -> Option<UpgradeActivation> {
-        Self::read_registry().get(&chain_id).and_then(|overrides| overrides.activation(upgrade_id))
+        Self::read_registry()
+            .get(&chain_id)
+            .and_then(|state| state.overrides.activation(upgrade_id))
     }
 
     /// Returns all runtime activation overrides for a chain.
     pub fn overrides(chain_id: u64) -> Option<UpgradeActivationOverrides> {
-        Self::read_registry().get(&chain_id).cloned()
+        Self::read_registry().get(&chain_id).map(|state| state.overrides.clone())
     }
 
-    /// Replaces all runtime activation overrides for a chain.
+    /// Returns the L1 block number of the last schedule replace for a chain.
+    pub fn last_applied_l1_block(chain_id: u64) -> Option<u64> {
+        Self::read_registry().get(&chain_id).and_then(|state| state.applied_l1_block)
+    }
+
+    /// Replaces all runtime activation overrides for a chain unconditionally.
+    ///
+    /// This bypasses the L1 block freshness guard and resets the applied-block marker; schedule
+    /// application should use [`try_replace_overrides`](Self::try_replace_overrides) instead.
     pub fn replace_overrides(chain_id: u64, overrides: UpgradeActivationOverrides) {
-        Self::write_registry().insert(chain_id, overrides);
+        Self::write_registry()
+            .insert(chain_id, ChainRuntimeUpgrades { overrides, applied_l1_block: None });
+    }
+
+    /// Replaces all runtime activation overrides for a chain if the write is not stale.
+    ///
+    /// A replace pinned to an older L1 block than the last applied schedule is rejected, so two
+    /// concurrent refreshes cannot end last-write-wins with the older schedule. Replaces pinned
+    /// to the same block are idempotent and accepted.
+    pub fn try_replace_overrides(
+        chain_id: u64,
+        overrides: UpgradeActivationOverrides,
+        l1_block_number: u64,
+    ) -> Result<(), StaleRuntimeUpgradeWrite> {
+        let mut registry = Self::write_registry();
+        let state = registry.entry(chain_id).or_default();
+        if let Some(applied_l1_block) = state.applied_l1_block
+            && l1_block_number < applied_l1_block
+        {
+            return Err(StaleRuntimeUpgradeWrite {
+                chain_id,
+                attempted_l1_block: l1_block_number,
+                applied_l1_block,
+            });
+        }
+
+        state.overrides = overrides;
+        state.applied_l1_block = Some(l1_block_number);
+
+        Ok(())
     }
 
     /// Clears all runtime activation overrides for a chain.
@@ -389,18 +461,18 @@ impl RuntimeUpgradeRegistry {
     /// Removes one runtime activation override for a chain and contract upgrade ID.
     pub fn remove_activation_override(chain_id: u64, upgrade_id: BaseUpgrade) -> bool {
         let mut registry = Self::write_registry();
-        let Some(overrides) = registry.get_mut(&chain_id) else {
+        let Some(state) = registry.get_mut(&chain_id) else {
             return false;
         };
 
-        overrides.remove_activation(upgrade_id)
+        state.overrides.remove_activation(upgrade_id)
     }
 
     /// Sets one runtime activation override for a chain and contract upgrade ID.
     pub fn set_activation(chain_id: u64, upgrade_id: BaseUpgrade, activation: UpgradeActivation) {
         let mut registry = Self::write_registry();
-        let overrides = registry.entry(chain_id).or_default();
-        overrides.set_activation(upgrade_id, activation)
+        let state = registry.entry(chain_id).or_default();
+        state.overrides.set_activation(upgrade_id, activation)
     }
 
     /// Sets one runtime timestamp activation override for a chain and contract upgrade ID.
