@@ -115,8 +115,9 @@ impl AlloyUpgradeSignalReader {
     ///
     /// Entries with names unknown to this binary are skipped with a warning: the node cannot
     /// apply them, and its protocol-version gate rejects any known signal it cannot follow.
-    /// Configured upgrades absent from the contract schedule are omitted rather than cleared, so
-    /// an unregistered upgrade leaves the local activation untouched.
+    /// Configured upgrades absent from the contract schedule are omitted rather than cleared:
+    /// startup sinks leave their local activation untouched, and the runtime registry replace
+    /// drops any prior override so they revert to static configuration.
     pub fn signals_from_entries(
         entries: Vec<IUpgradeSignal::Upgrade>,
         upgrade_ids: &[BaseUpgrade],
@@ -160,7 +161,7 @@ impl AlloyUpgradeSignalReader {
                 debug!(
                     target: "upgrade_signal",
                     upgrade_id = %upgrade_id.contract_id(),
-                    "configured upgrade is not registered in the contract schedule; leaving local activation unchanged"
+                    "configured upgrade is not registered in the contract schedule; static configuration applies"
                 );
             }
         }
@@ -187,7 +188,9 @@ impl AlloyUpgradeSignalReader {
                 .map_err(|error| UpgradeSignalError::decode("scheduleId decode failed", error))?;
 
         let signals = Self::signals_from_entries(entries, upgrade_ids, l1_block_number);
-        Ok(UpgradeSignalSchedule::new(signals).with_schedule_id(schedule_id))
+        Ok(UpgradeSignalSchedule::new(signals)
+            .with_schedule_id(schedule_id)
+            .with_l1_block_number(l1_block_number))
     }
 
     /// Reads the upgrade signal schedule for `upgrade_ids`.

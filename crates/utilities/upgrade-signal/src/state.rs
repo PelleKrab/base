@@ -41,17 +41,29 @@ pub struct UpgradeSignalSchedule {
     pub signals: Vec<UpgradeSignal>,
     /// Cumulative contract schedule ID at the read block, zero when unknown.
     pub schedule_id: B256,
+    /// L1 block number the schedule was read at, `None` for locally constructed schedules.
+    ///
+    /// This is carried on the schedule rather than derived from its signals so an empty
+    /// schedule (no configured upgrade registered in the contract) still pins the freshness
+    /// guard when it replaces the runtime registry.
+    pub l1_block_number: Option<u64>,
 }
 
 impl UpgradeSignalSchedule {
     /// Creates a new upgrade signal schedule.
     pub const fn new(signals: Vec<UpgradeSignal>) -> Self {
-        Self { signals, schedule_id: B256::ZERO }
+        Self { signals, schedule_id: B256::ZERO, l1_block_number: None }
     }
 
     /// Sets the cumulative contract schedule ID observed with this schedule.
     pub const fn with_schedule_id(mut self, schedule_id: B256) -> Self {
         self.schedule_id = schedule_id;
+        self
+    }
+
+    /// Sets the L1 block number the schedule was read at.
+    pub const fn with_l1_block_number(mut self, l1_block_number: u64) -> Self {
+        self.l1_block_number = Some(l1_block_number);
         self
     }
 }

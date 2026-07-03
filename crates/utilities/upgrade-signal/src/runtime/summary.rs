@@ -54,7 +54,9 @@ impl UpgradeSignalApplySummary {
     pub fn new(chain_id: u64, schedule: &UpgradeSignalSchedule) -> Self {
         Self {
             chain_id,
-            l1_block_number: schedule.signals.iter().map(|signal| signal.l1_block_number).max(),
+            l1_block_number: schedule
+                .l1_block_number
+                .or_else(|| schedule.signals.iter().map(|signal| signal.l1_block_number).max()),
             configured_upgrades: schedule.signals.len(),
             applied_upgrades: 0,
             cleared_upgrades: 0,

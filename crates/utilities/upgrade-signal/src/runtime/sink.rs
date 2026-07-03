@@ -120,12 +120,16 @@ impl UpgradeSignalRuntimeApplier {
     /// Applies a schedule to the runtime upgrade registry for one chain.
     ///
     /// The replace is pinned to the schedule's L1 read block; a schedule older than the last
-    /// applied one is rejected with [`UpgradeSignalError::StaleSchedule`].
+    /// applied one is rejected with [`UpgradeSignalError::StaleSchedule`]. The schedule-level
+    /// read block is preferred so an empty schedule stays pinned; the per-signal maximum is only
+    /// a fallback for locally constructed schedules.
     pub fn apply_schedule(
         chain_id: u64,
         schedule: &UpgradeSignalSchedule,
     ) -> Result<UpgradeSignalApplySummary, UpgradeSignalError> {
-        let l1_block_number = schedule.signals.iter().map(|signal| signal.l1_block_number).max();
+        let l1_block_number = schedule
+            .l1_block_number
+            .or_else(|| schedule.signals.iter().map(|signal| signal.l1_block_number).max());
         let mut sink = RuntimeRegistrySink::new(chain_id).with_l1_block_number(l1_block_number);
         Self::apply_schedule_to_sink(chain_id, schedule, &mut sink)
     }
@@ -300,6 +304,58 @@ mod tests {
             RuntimeUpgradeRegistry::activation(chain_id, BaseUpgrade::Azul),
             Some(UpgradeActivation::Timestamp(42))
         );
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    #[test]
+    fn empty_schedule_rejected_when_older_than_applied_block() {
+        let chain_id = 9_000_012;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+
+        UpgradeSignalRuntimeApplier::apply_schedule(
+            chain_id,
+            &schedule_at_block(&[(BaseUpgrade::Azul, 42)], 20),
+        )
+        .unwrap();
+
+        // A stale empty read must not wipe the newer applied schedule or its freshness marker.
+        let empty = crate::UpgradeSignalSchedule::new(Vec::new()).with_l1_block_number(19);
+        let error = UpgradeSignalRuntimeApplier::apply_schedule(chain_id, &empty).unwrap_err();
+
+        assert!(matches!(
+            error,
+            crate::UpgradeSignalError::StaleSchedule {
+                attempted_l1_block: 19,
+                applied_l1_block: 20,
+                ..
+            }
+        ));
+        assert_eq!(
+            RuntimeUpgradeRegistry::activation(chain_id, BaseUpgrade::Azul),
+            Some(UpgradeActivation::Timestamp(42))
+        );
+        assert_eq!(RuntimeUpgradeRegistry::last_applied_l1_block(chain_id), Some(20));
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    #[test]
+    fn newer_empty_schedule_clears_overrides_but_keeps_freshness_marker() {
+        let chain_id = 9_000_013;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+
+        UpgradeSignalRuntimeApplier::apply_schedule(
+            chain_id,
+            &schedule_at_block(&[(BaseUpgrade::Azul, 42)], 20),
+        )
+        .unwrap();
+
+        let empty = crate::UpgradeSignalSchedule::new(Vec::new()).with_l1_block_number(21);
+        UpgradeSignalRuntimeApplier::apply_schedule(chain_id, &empty).unwrap();
+
+        assert_eq!(RuntimeUpgradeRegistry::activation(chain_id, BaseUpgrade::Azul), None);
+        assert_eq!(RuntimeUpgradeRegistry::last_applied_l1_block(chain_id), Some(21));
 
         RuntimeUpgradeRegistry::clear_chain(chain_id);
     }
