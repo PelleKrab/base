@@ -15,10 +15,12 @@ pub struct UpgradeSignalArgs {
     #[arg(long = "upgrade-signal.contract", env = "BASE_NODE_UPGRADE_SIGNAL_CONTRACT")]
     pub contract_address: Option<Address>,
 
-    /// Upgrade IDs to pass to the L1 upgrade signal contract.
+    /// Upgrade IDs scoping upgrade-signal metrics and diagnostics.
     ///
+    /// The applied schedule always covers every upgrade registered in the L1 contract; this
+    /// flag only selects which upgrades are tracked in metrics and reported when unregistered.
     /// If omitted while the contract is configured, all contract-backed Base upgrade IDs are
-    /// read.
+    /// tracked.
     #[arg(
         long = "upgrade-signal.upgrade-id",
         env = "BASE_NODE_UPGRADE_SIGNAL_UPGRADE_ID",

@@ -111,19 +111,21 @@ impl AlloyUpgradeSignalReader {
         Ok((block.header.number, BlockId::hash(block.header.hash)))
     }
 
-    /// Maps decoded contract schedule entries onto signals for the configured upgrades.
+    /// Maps decoded contract schedule entries onto signals.
     ///
-    /// Entries with names unknown to this binary are skipped with a warning: the node cannot
-    /// apply them, and its protocol-version gate rejects any known signal it cannot follow.
-    /// Configured upgrades absent from the contract schedule are omitted rather than cleared:
-    /// startup sinks leave their local activation untouched, and the runtime registry replace
-    /// drops any prior override so they revert to static configuration.
+    /// The contract schedule is authoritative and applied wholesale: every entry with a name
+    /// known to this binary becomes a signal, regardless of the configured upgrade IDs, which
+    /// only scope metrics and the unregistered-upgrade diagnostics. Entries with unknown names
+    /// are skipped with a warning: the node cannot apply them, and its protocol-version gate
+    /// rejects any known signal it cannot follow. Upgrades absent from the contract schedule
+    /// produce no signal: startup sinks leave their local activation untouched, and the runtime
+    /// registry replace drops any prior override so they revert to static configuration.
     pub fn signals_from_entries(
         entries: Vec<IUpgradeSignal::Upgrade>,
         upgrade_ids: &[BaseUpgrade],
         l1_block_number: u64,
     ) -> Vec<UpgradeSignal> {
-        let mut signals: Vec<UpgradeSignal> = Vec::with_capacity(upgrade_ids.len());
+        let mut signals: Vec<UpgradeSignal> = Vec::with_capacity(entries.len());
         for entry in entries {
             let Some(upgrade_id) = BaseUpgrade::from_contract_fork_name(&entry.name) else {
                 warn!(
@@ -135,9 +137,6 @@ impl AlloyUpgradeSignalReader {
                 );
                 continue;
             };
-            if !upgrade_ids.contains(&upgrade_id) {
-                continue;
-            }
             if signals.iter().any(|signal| signal.upgrade_id == upgrade_id) {
                 warn!(
                     target: "upgrade_signal",
@@ -193,10 +192,12 @@ impl AlloyUpgradeSignalReader {
             .with_l1_block_number(l1_block_number))
     }
 
-    /// Reads the upgrade signal schedule for `upgrade_ids`.
+    /// Reads the whole upgrade signal schedule registered in the contract.
     ///
-    /// The whole schedule is read with one `getSchedule` call (plus the pinned block and schedule
-    /// ID), so a failure records `l1_read_errors_total` for every configured upgrade ID.
+    /// The schedule is read with one `getSchedule` call (plus the pinned block and schedule ID)
+    /// and covers every registered upgrade known to this binary; `upgrade_ids` only scopes error
+    /// metrics and diagnostics. A failure records `l1_read_errors_total` for every configured
+    /// upgrade ID.
     pub async fn read_schedule(
         &self,
         upgrade_ids: &[BaseUpgrade],
@@ -323,15 +324,18 @@ mod tests {
     }
 
     #[test]
-    fn filters_unconfigured_entries() {
+    fn applies_entries_beyond_configured_upgrades() {
+        // The contract schedule is authoritative: the configured upgrade IDs scope metrics and
+        // diagnostics, not which registered entries are applied.
         let signals = AlloyUpgradeSignalReader::signals_from_entries(
             vec![entry("azul", 42, 7), entry("beryl", 84, 8)],
             &[BaseUpgrade::Beryl],
             11,
         );
 
-        assert_eq!(signals.len(), 1);
-        assert_eq!(signals[0].upgrade_id, BaseUpgrade::Beryl);
+        assert_eq!(signals.len(), 2);
+        assert_eq!(signals[0].upgrade_id, BaseUpgrade::Azul);
+        assert_eq!(signals[1].upgrade_id, BaseUpgrade::Beryl);
     }
 
     #[test]

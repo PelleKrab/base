@@ -19,7 +19,10 @@ use crate::{
 pub struct UpgradeSignalConfig {
     /// L1 upgrade signal contract or proxy address.
     pub contract_address: Address,
-    /// Contract-backed upgrades to pass to the contract.
+    /// Contract-backed upgrades tracked for metrics and diagnostics.
+    ///
+    /// The applied schedule always covers every upgrade registered in the contract; this list
+    /// does not filter application.
     pub upgrade_ids: Vec<BaseUpgrade>,
     /// Local schedule mutation mode.
     pub mode: UpgradeSignalMode,
