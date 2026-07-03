@@ -90,7 +90,7 @@ impl UpgradeSignalRuntimeValidation {
         }
 
         self.validate_no_retroactive_changes(chain_id, schedule, now)?;
-        self.validate_fork_ladder_monotonicity(chain_id, schedule)
+        self.validate_fork_ladder_monotonicity(schedule)
     }
 
     /// Rejects signals that would rewrite fork history for the schedule target.
@@ -100,6 +100,11 @@ impl UpgradeSignalRuntimeValidation {
     /// activation timestamp that is not in the future. Both would change how blocks at or after
     /// the affected timestamp are interpreted, diverging restarted or refreshed nodes from the
     /// rest of the network.
+    ///
+    /// Schedule application replaces the chain's whole runtime override set, so every baseline
+    /// upgrade is inspected, not just the signaled ones: an upgrade omitted from the schedule
+    /// reverts to its baseline activation post-apply, which is an implicit clear when a runtime
+    /// override for it exists.
     fn validate_no_retroactive_changes(
         &self,
         chain_id: u64,
@@ -110,15 +115,21 @@ impl UpgradeSignalRuntimeValidation {
             return Ok(());
         };
 
-        for signal in &schedule.signals {
-            // Upgrades outside the baseline are not applied by this target, so their signals
-            // cannot rewrite its history.
-            let Some(baseline_activation) = baseline.activation(signal.upgrade_id) else {
-                continue;
-            };
-            let current = RuntimeUpgradeRegistry::activation(chain_id, signal.upgrade_id)
-                .unwrap_or(baseline_activation);
-            let new = UpgradeActivation::from_timestamp(signal.positive_activation_timestamp());
+        // Signals outside the baseline are not applied by this target, so they cannot rewrite
+        // its history and are not iterated here.
+        for (upgrade_id, baseline_activation) in &baseline.activations {
+            let current = RuntimeUpgradeRegistry::activation(chain_id, *upgrade_id)
+                .unwrap_or(*baseline_activation);
+            // Post-apply, an omitted upgrade's runtime override is dropped by the registry
+            // replace and its activation reverts to the baseline.
+            let new = schedule
+                .signals
+                .iter()
+                .find(|signal| signal.upgrade_id == *upgrade_id)
+                .map(|signal| {
+                    UpgradeActivation::from_timestamp(signal.positive_activation_timestamp())
+                })
+                .unwrap_or(*baseline_activation);
             if new == current {
                 continue;
             }
@@ -127,7 +138,7 @@ impl UpgradeSignalRuntimeValidation {
                 && activated_timestamp <= now
             {
                 return Err(UpgradeSignalError::retroactive_upgrade_change(
-                    signal.upgrade_id.contract_id().to_string(),
+                    upgrade_id.contract_id().to_string(),
                     activated_timestamp,
                     new.timestamp(),
                 ));
@@ -137,7 +148,7 @@ impl UpgradeSignalRuntimeValidation {
                 && new_timestamp <= now
             {
                 return Err(UpgradeSignalError::retroactive_activation_timestamp(
-                    signal.upgrade_id.contract_id().to_string(),
+                    upgrade_id.contract_id().to_string(),
                     new_timestamp,
                     now,
                 ));
@@ -153,11 +164,12 @@ impl UpgradeSignalRuntimeValidation {
     /// execution fork conditions are independent, so an execution-ladder upgrade that activates
     /// before one of its predecessors — or while a predecessor is unscheduled — makes the two
     /// layers disagree about which forks are active. The check compares the post-apply effective
-    /// activation (signal, else runtime registry override, else baseline) of every
-    /// contract-backed execution upgrade the target tracks, in ladder order.
+    /// activation of every contract-backed execution upgrade the target tracks, in ladder order.
+    /// Schedule application replaces the chain's whole runtime override set, so post-apply an
+    /// omitted upgrade resolves to its baseline activation — pre-apply registry overrides are
+    /// deliberately not consulted because the replace drops them.
     fn validate_fork_ladder_monotonicity(
         &self,
-        chain_id: u64,
         schedule: &UpgradeSignalSchedule,
     ) -> Result<(), UpgradeSignalError> {
         let Some(baseline) = &self.baseline_activations else {
@@ -186,7 +198,6 @@ impl UpgradeSignalRuntimeValidation {
                 .map(|signal| {
                     UpgradeActivation::from_timestamp(signal.positive_activation_timestamp())
                 })
-                .or_else(|| RuntimeUpgradeRegistry::activation(chain_id, upgrade_id))
                 .unwrap_or(baseline_activation);
 
             match effective.timestamp() {
@@ -455,6 +466,53 @@ mod tests {
         // Later-or-equal activations along the ladder are fine.
         assert!(validation.validate_schedule_at(chain_id, &beryl_only_schedule(400), 100).is_ok());
         assert!(validation.validate_schedule_at(chain_id, &beryl_only_schedule(300), 100).is_ok());
+    }
+
+    #[test]
+    fn rejects_implicit_clear_of_activated_registry_override() {
+        let chain_id = 9_200_020;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        RuntimeUpgradeRegistry::set_activation_timestamp(chain_id, BaseUpgrade::Azul, 50);
+        let validation = UpgradeSignalRuntimeValidation::disabled().with_baseline_activations(
+            ladder_baseline(UpgradeActivation::Never, UpgradeActivation::Never),
+        );
+
+        // The schedule omits Azul, so the registry replace would drop its activated override
+        // and revert Azul to the baseline `Never` — an implicit retroactive clear.
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &UpgradeSignalSchedule::new(Vec::new()), 100),
+            Err(UpgradeSignalError::RetroactiveUpgradeChange {
+                activated_timestamp: 50,
+                new_activation: None,
+                ..
+            })
+        ));
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    #[test]
+    fn ladder_check_ignores_registry_overrides_dropped_by_replace() {
+        let chain_id = 9_200_021;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        // A future Azul override exists, but the schedule omits Azul, so the replace drops it
+        // and Azul reverts to the baseline `Never`.
+        RuntimeUpgradeRegistry::set_activation_timestamp(chain_id, BaseUpgrade::Azul, 300);
+        let validation = UpgradeSignalRuntimeValidation::disabled().with_baseline_activations(
+            ladder_baseline(UpgradeActivation::Never, UpgradeActivation::Never),
+        );
+
+        // Post-apply, Beryl would be scheduled while its predecessor Azul is unscheduled.
+        assert!(matches!(
+            validation.validate_schedule_at(chain_id, &beryl_only_schedule(400), 100),
+            Err(UpgradeSignalError::NonMonotonicSchedule {
+                activation_timestamp: 400,
+                previous_activation_timestamp: None,
+                ..
+            })
+        ));
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
     }
 
     #[test]
