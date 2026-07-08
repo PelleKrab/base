@@ -1,4 +1,4 @@
-use alloy_primitives::{Address, U256};
+use alloy_primitives::Address;
 use base_common_genesis::{UpgradeActivationOverrides, UpgradeActivationSink};
 use url::Url;
 
@@ -40,7 +40,7 @@ impl UpgradeSignalArgs {
             contract_address,
             mode: self.mode,
             l1_block_tag: self.l1_block_tag.block_number_or_tag(),
-            node_protocol_version: U256::from(UpgradeSignalDefaults::NODE_PROTOCOL_VERSION),
+            node_protocol_version: UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode(),
         })
     }
 
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(config.mode, UpgradeSignalMode::StartupApply);
         assert_eq!(
             config.node_protocol_version,
-            U256::from(UpgradeSignalDefaults::NODE_PROTOCOL_VERSION)
+            UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode()
         );
     }
 

@@ -10,12 +10,10 @@ use crate::{AlloyUpgradeSignalReader, UpgradeSignalMetricLayer, UpgradeSignalMet
 /// L1 upgrade signal values for one contract-backed upgrade.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct UpgradeSignal {
-    /// Contract-backed upgrade passed to the L1 contract.
+    /// Contract-backed upgrade the registration ID resolves to.
     pub upgrade_id: BaseUpgrade,
-    /// L2 activation timestamp announced on L1.
+    /// L2 activation timestamp announced on L1, `0` when no activation is scheduled.
     pub activation_timestamp: u64,
-    /// Minimum node protocol version announced on L1.
-    pub protocol_version: U256,
     /// L1 block number used for the contract read.
     pub l1_block_number: u64,
 }
@@ -30,7 +28,6 @@ impl UpgradeSignal {
     pub fn has_same_contract_values(&self, other: &Self) -> bool {
         self.upgrade_id == other.upgrade_id
             && self.activation_timestamp == other.activation_timestamp
-            && self.protocol_version == other.protocol_version
     }
 }
 
@@ -39,6 +36,12 @@ impl UpgradeSignal {
 pub struct UpgradeSignalSchedule {
     /// Signals read from L1.
     pub signals: Vec<UpgradeSignal>,
+    /// Minimum node protocol version announced on L1 for the whole schedule.
+    ///
+    /// The contract exposes one global packed-semver minimum
+    /// ([`ProtocolVersion`](crate::ProtocolVersion) encoding) instead of per-upgrade versions;
+    /// `0` means the contract declares no minimum.
+    pub min_protocol_version: U256,
     /// L1 block number the schedule was read at, `None` for locally constructed schedules.
     ///
     /// This is carried on the schedule rather than derived from its signals so an empty
@@ -50,7 +53,13 @@ pub struct UpgradeSignalSchedule {
 impl UpgradeSignalSchedule {
     /// Creates a new upgrade signal schedule.
     pub const fn new(signals: Vec<UpgradeSignal>) -> Self {
-        Self { signals, l1_block_number: None }
+        Self { signals, min_protocol_version: U256::ZERO, l1_block_number: None }
+    }
+
+    /// Sets the minimum node protocol version announced on L1.
+    pub const fn with_min_protocol_version(mut self, min_protocol_version: U256) -> Self {
+        self.min_protocol_version = min_protocol_version;
+        self
     }
 
     /// Sets the L1 block number the schedule was read at.
@@ -128,6 +137,10 @@ impl UpgradeSignalMonitor {
         &mut self,
         schedule: UpgradeSignalSchedule,
     ) -> Vec<UpgradeSignalStateUpdate> {
+        UpgradeSignalMetrics::record_min_protocol_version(
+            self.metrics_layer,
+            schedule.min_protocol_version,
+        );
         schedule.signals.into_iter().map(|signal| self.update_signal(signal)).collect()
     }
 
@@ -147,15 +160,12 @@ impl UpgradeSignalMonitor {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::U256;
-
     use super::*;
 
     fn signal(timestamp: u64) -> UpgradeSignal {
         UpgradeSignal {
             upgrade_id: BaseUpgrade::Azul,
             activation_timestamp: timestamp,
-            protocol_version: U256::from(7),
             l1_block_number: 1,
         }
     }

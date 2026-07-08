@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::UpgradeSignalSchedule;
+use crate::{ProtocolVersion, UpgradeSignalSchedule};
 
 /// Runtime action taken for one upgrade signal.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -24,8 +24,6 @@ pub struct UpgradeSignalApplyChange {
     pub action: UpgradeSignalApplyAction,
     /// Activation timestamp read from the L1 contract.
     pub activation_timestamp: u64,
-    /// Minimum node protocol version read from the L1 contract.
-    pub minimum_protocol_version: String,
     /// L1 block number used for the contract read.
     pub l1_block_number: u64,
 }
@@ -37,6 +35,8 @@ pub struct UpgradeSignalApplySummary {
     pub chain_id: u64,
     /// L1 block number used for the contract read.
     pub l1_block_number: Option<u64>,
+    /// Minimum node protocol version announced on L1 for the schedule, as dotted semver.
+    pub minimum_protocol_version: String,
     /// Number of registered upgrade signals read from L1.
     pub registered_upgrades: usize,
     /// Number of upgrade timestamps applied.
@@ -57,6 +57,8 @@ impl UpgradeSignalApplySummary {
             l1_block_number: schedule
                 .l1_block_number
                 .or_else(|| schedule.signals.iter().map(|signal| signal.l1_block_number).max()),
+            minimum_protocol_version: ProtocolVersion::decode(schedule.min_protocol_version)
+                .to_string(),
             registered_upgrades: schedule.signals.len(),
             applied_upgrades: 0,
             cleared_upgrades: 0,
@@ -98,6 +100,7 @@ impl UpgradeSignalApplySummary {
             destination = target,
             chain_id = self.chain_id,
             l1_block_number = ?self.l1_block_number,
+            minimum_protocol_version = %self.minimum_protocol_version,
             applied_upgrades = self.applied_upgrades,
             cleared_upgrades = self.cleared_upgrades,
             ignored_upgrades = self.ignored_upgrades,

@@ -21,24 +21,11 @@ pub enum UpgradeSignalError {
         /// Decode error string.
         error: String,
     },
-    /// The contract schedule registered the same upgrade ID more than once.
-    #[error("contract schedule contains duplicate entries for upgrade {upgrade_id}")]
-    DuplicateContractEntry {
-        /// Upgrade registered more than once.
-        upgrade_id: BaseUpgrade,
-    },
-    /// A positive activation timestamp was not paired with a minimum node protocol version.
-    #[error(
-        "upgrade signal for {0} has an activation timestamp but no minimum node protocol version"
-    )]
-    MissingProtocolVersion(BaseUpgrade),
     /// The contract requires a newer node protocol version than this binary supports.
     #[error(
-        "upgrade signal for {upgrade_id} requires node protocol version {minimum_protocol_version}, but this binary supports {node_protocol_version}"
+        "upgrade signal schedule requires node protocol version {minimum_protocol_version}, but this binary supports {node_protocol_version}"
     )]
     UnsupportedProtocolVersion {
-        /// Upgrade whose signal required a newer protocol version.
-        upgrade_id: BaseUpgrade,
         /// Minimum node protocol version read from L1.
         minimum_protocol_version: String,
         /// Node protocol version supported by this binary.
@@ -92,24 +79,12 @@ impl UpgradeSignalError {
         Self::Decode { context, error: error.to_string() }
     }
 
-    /// Creates a duplicate contract entry error.
-    pub const fn duplicate_contract_entry(upgrade_id: BaseUpgrade) -> Self {
-        Self::DuplicateContractEntry { upgrade_id }
-    }
-
-    /// Creates a missing protocol version error.
-    pub const fn missing_protocol_version(upgrade_id: BaseUpgrade) -> Self {
-        Self::MissingProtocolVersion(upgrade_id)
-    }
-
     /// Creates an unsupported protocol version error.
     pub fn unsupported_protocol_version(
-        upgrade_id: BaseUpgrade,
         minimum_protocol_version: impl ToString,
         node_protocol_version: impl ToString,
     ) -> Self {
         Self::UnsupportedProtocolVersion {
-            upgrade_id,
             minimum_protocol_version: minimum_protocol_version.to_string(),
             node_protocol_version: node_protocol_version.to_string(),
         }

@@ -294,7 +294,6 @@ mod tests {
                 .map(|(upgrade_id, activation_timestamp)| base_upgrade_signal::UpgradeSignal {
                     upgrade_id: *upgrade_id,
                     activation_timestamp: *activation_timestamp,
-                    protocol_version: Default::default(),
                     l1_block_number: 1,
                 })
                 .collect(),

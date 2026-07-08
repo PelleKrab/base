@@ -247,7 +247,7 @@ impl Default for UpgradeSignalRuntimeValidation {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{U256, address};
+    use alloy_primitives::address;
 
     use super::*;
     use crate::{UpgradeSignal, UpgradeSignalSchedule};
@@ -256,7 +256,6 @@ mod tests {
         UpgradeSignalSchedule::new(vec![UpgradeSignal {
             upgrade_id: BaseUpgrade::Beryl,
             activation_timestamp: timestamp,
-            protocol_version: U256::from(7),
             l1_block_number: 1,
         }])
     }
@@ -265,7 +264,6 @@ mod tests {
         UpgradeSignalSchedule::new(vec![UpgradeSignal {
             upgrade_id: BaseUpgrade::Azul,
             activation_timestamp: timestamp,
-            protocol_version: U256::from(7),
             l1_block_number: 1,
         }])
     }
@@ -413,7 +411,6 @@ mod tests {
         UpgradeSignalSchedule::new(vec![UpgradeSignal {
             upgrade_id: BaseUpgrade::Beryl,
             activation_timestamp: timestamp,
-            protocol_version: U256::from(7),
             l1_block_number: 1,
         }])
     }

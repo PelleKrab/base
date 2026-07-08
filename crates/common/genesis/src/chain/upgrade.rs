@@ -42,9 +42,9 @@ hardfork!(
     /// This single enum spans two domains:
     /// - the **execution fork ladder** ([`BaseUpgrade::EXECUTION_VARIANTS`]) that maps onto the
     ///   reth/revm hardfork schedule, and
-    /// - the **contract-backed upgrade set** ([`BaseUpgrade::CONTRACT_VARIANTS`]) that is keyed by
-    ///   the L1 upgrade-signal contract `hardforkId` strings and the genesis [`UpgradeConfig`]
-    ///   timestamp fields.
+    /// - the **contract-backed upgrade set** ([`BaseUpgrade::CONTRACT_VARIANTS`]) stored in the
+    ///   genesis [`UpgradeConfig`] timestamp fields, of which the subset addressable by the
+    ///   numeric L1 upgrade-signal registry is [`BaseUpgrade::REGISTRY_VARIANTS`].
     ///
     /// Variants are listed in chronological order. [`Bedrock`](BaseUpgrade::Bedrock) is
     /// execution-only (block-activated, not contract-backed), while
@@ -216,9 +216,9 @@ impl BaseUpgrade {
     /// This mirrors the fork names the static config and the reth hardfork schedule use in
     /// practice: the canonical Base upgrade names, legacy Base-specific config aliases, plus the
     /// Ethereum execution hardfork each upgrade carries (`shanghaiTime`/`canyonTime`,
-    /// `cancunTime`/`ecotoneTime`, `pragueTime`/`isthmusTime`, `osaka`/`azul`). It is deliberately
-    /// not used for contract schedule entries, which must use the canonical
-    /// [`contract_id`](Self::contract_id).
+    /// `cancunTime`/`ecotoneTime`, `pragueTime`/`isthmusTime`, `osaka`/`azul`). It plays no role
+    /// in contract schedule reads, which resolve upgrades by numeric registration ID via
+    /// [`from_contract_registration_id`](Self::from_contract_registration_id).
     const CONTRACT_FORK_ALIASES: &'static [(&'static str, Self)] = &[
         ("regolith", Self::Regolith),
         ("shanghai", Self::Canyon),
@@ -256,13 +256,44 @@ impl BaseUpgrade {
             .map(|(_, upgrade)| *upgrade)
     }
 
-    /// Returns the contract-backed upgrade registered under the exact canonical contract ID.
+    /// The upgrades addressable by the numeric L1 upgrade-signal registry, indexed by their
+    /// contract registration ID.
     ///
-    /// Contract schedule entries are matched strictly against [`contract_id`](Self::contract_id)
-    /// — no execution-hardfork or legacy aliases — so one registered name can only ever resolve
-    /// to one upgrade.
-    pub fn from_contract_id(name: &str) -> Option<Self> {
-        Self::CONTRACT_VARIANTS.into_iter().find(|upgrade| upgrade.contract_id() == name)
+    /// The registry is append-only and names live off-chain: the contract assigns each upgrade an
+    /// ascending numeric ID equal to its registration index, so this table is the node-side
+    /// source of truth for which upgrade each ID refers to. Only upgrades whose activation is
+    /// still dynamically schedulable are registered — upgrades that activated before the registry
+    /// existed cannot be registered retroactively (the contract requires future activation
+    /// timestamps) and stay on static configuration. New registrations must be appended here in
+    /// lock-step with governance registration order.
+    pub const REGISTRY_VARIANTS: [Self; 3] = [Self::Azul, Self::Beryl, Self::Cobalt];
+
+    /// Returns the contract registration ID this upgrade is registered under in the numeric L1
+    /// upgrade-signal registry, or `None` for upgrades that predate the registry.
+    ///
+    /// Must stay the exact inverse of
+    /// [`from_contract_registration_id`](Self::from_contract_registration_id).
+    pub const fn contract_registration_id(self) -> Option<u64> {
+        match self {
+            Self::Azul => Some(0),
+            Self::Beryl => Some(1),
+            Self::Cobalt => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Returns the upgrade registered under a numeric contract registration ID.
+    ///
+    /// Returns `None` for IDs this binary does not know, which callers must treat as a
+    /// newer-than-this-binary registration rather than an error: the registry is append-only, so
+    /// unknown IDs can only appear after every known one.
+    pub const fn from_contract_registration_id(id: u64) -> Option<Self> {
+        match id {
+            0 => Some(Self::Azul),
+            1 => Some(Self::Beryl),
+            2 => Some(Self::Cobalt),
+            _ => None,
+        }
     }
 
     /// Compares a fork name against a normalized (lowercase, separator-free) alias, ignoring
@@ -906,6 +937,19 @@ mod tests {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn registration_ids_round_trip_and_match_registry_variants() {
+        for (index, upgrade) in BaseUpgrade::REGISTRY_VARIANTS.into_iter().enumerate() {
+            let id = index as u64;
+            assert_eq!(upgrade.contract_registration_id(), Some(id));
+            assert_eq!(BaseUpgrade::from_contract_registration_id(id), Some(upgrade));
+        }
+
+        let unknown = BaseUpgrade::REGISTRY_VARIANTS.len() as u64;
+        assert_eq!(BaseUpgrade::from_contract_registration_id(unknown), None);
+        assert_eq!(BaseUpgrade::Regolith.contract_registration_id(), None);
+    }
 
     #[test]
     fn runtime_registry_tracks_timestamp_and_never_overrides() {

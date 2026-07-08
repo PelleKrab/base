@@ -6511,7 +6511,6 @@ dependencies = [
  "clap",
  "eyre",
  "metrics",
- "rstest",
  "serde",
  "thiserror 2.0.18",
  "tokio",

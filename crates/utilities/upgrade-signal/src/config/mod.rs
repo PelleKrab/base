@@ -2,6 +2,8 @@
 
 use core::time::Duration;
 
+use crate::ProtocolVersion;
+
 mod args;
 pub use args::{
     UpgradeSignalArgs, UpgradeSignalL1RpcArgs, UpgradeSignalSinks, UpgradeSignalStartupConfig,
@@ -32,7 +34,8 @@ impl UpgradeSignalDefaults {
 
     /// Node protocol version supported by this binary for contract-backed upgrade signals.
     ///
-    /// Contract schedules with a higher minimum protocol version are rejected before any timestamp is
-    /// applied. Bump this with the node software that fully implements the next dynamic upgrade.
-    pub const NODE_PROTOCOL_VERSION: u64 = 7;
+    /// Compared against the contract's global `minimumProtocolVersion`: schedules that require a
+    /// newer version are rejected before any timestamp is applied. Bump this with the node
+    /// software that fully implements the next dynamic upgrade.
+    pub const NODE_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 1, 0);
 }

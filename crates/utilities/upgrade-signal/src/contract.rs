@@ -7,7 +7,7 @@ use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::{BlockId, BlockNumberOrTag, TransactionInput, TransactionRequest};
 use alloy_sol_types::{SolCall, sol};
 use base_common_genesis::BaseUpgrade;
-use tokio::time::sleep;
+use tokio::{time::sleep, try_join};
 use tracing::warn;
 
 use crate::{
@@ -20,20 +20,17 @@ sol! {
     ///
     /// The address can be a proxy. Nodes only depend on this read interface.
     interface IUpgradeSignal {
-        /// One registered upgrade in the contract schedule.
-        struct Upgrade {
-            /// Upgrade ID string the upgrade was registered under.
-            string name;
-            /// L2 activation timestamp, `0` when no activation is scheduled.
-            uint64 timestamp;
-            /// Minimum node protocol version required to follow the upgrade.
-            uint256 protocolVersion;
-            /// Cumulative schedule hash through this upgrade's last update.
-            bytes32 scheduleId;
-        }
+        /// Returns the L2 activation timestamp of every registered upgrade, ordered by
+        /// registration ID (`0` = registered but not scheduled).
+        ///
+        /// The registry is append-only and keeps upgrade names off-chain: each upgrade's ID is
+        /// its registration index, resolved node-side via
+        /// `BaseUpgrade::from_contract_registration_id`.
+        function getSchedule() external view returns (uint64[] memory);
 
-        /// Returns the full ordered schedule of registered upgrades.
-        function getSchedule() external view returns (Upgrade[] memory);
+        /// Returns the minimum node protocol version required to follow the schedule, as a
+        /// packed semver `uint256` (`0` = no minimum declared).
+        function minimumProtocolVersion() external view returns (uint256);
     }
 }
 
@@ -83,8 +80,9 @@ impl AlloyUpgradeSignalReader {
 
     /// Returns the L1 block number and concrete block ID for the configured block tag.
     ///
-    /// Pinning reads to a concrete block hash ensures the schedule call observes one L1 state.
-    /// The block tag (finalized by default) keeps the schedule reorg-stable.
+    /// Pinning reads to a concrete block hash ensures the schedule and minimum-version calls
+    /// observe one L1 state. The block tag (finalized by default) keeps the schedule
+    /// reorg-stable.
     pub async fn pinned_l1_block_id(&self) -> Result<(u64, BlockId), UpgradeSignalError> {
         let block = self
             .provider
@@ -98,65 +96,70 @@ impl AlloyUpgradeSignalReader {
         Ok((block.header.number, BlockId::hash(block.header.hash)))
     }
 
-    /// Maps decoded contract schedule entries onto signals.
+    /// Maps the contract timestamp schedule onto signals.
     ///
-    /// The contract schedule is authoritative and applied wholesale. Entries are matched against
-    /// the exact canonical [`BaseUpgrade::contract_id`]; entries with unknown names are skipped
-    /// with a warning (the node cannot apply them, and its protocol-version gate rejects any
-    /// known signal it cannot follow), while two entries registered under the same canonical name
-    /// are malformed contract data and fail the read. Upgrades absent from the contract schedule
-    /// produce no signal: startup sinks leave their local activation untouched, and the runtime
-    /// registry replace drops any prior override so they revert to static configuration.
-    pub fn signals_from_entries(
-        entries: Vec<IUpgradeSignal::Upgrade>,
-        l1_block_number: u64,
-    ) -> Result<Vec<UpgradeSignal>, UpgradeSignalError> {
-        let mut signals: Vec<UpgradeSignal> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let Some(upgrade_id) = BaseUpgrade::from_contract_id(&entry.name) else {
+    /// The contract schedule is authoritative and applied wholesale. Each array index is a
+    /// registration ID resolved through [`BaseUpgrade::from_contract_registration_id`];
+    /// registrations unknown to this binary are skipped with a warning (the registry is
+    /// append-only, so these are upgrades newer than this binary, and the schedule-level minimum
+    /// protocol version gate rejects any schedule this node must not follow). Upgrades absent
+    /// from the contract schedule produce no signal: startup sinks leave their local activation
+    /// untouched, and the runtime registry replace drops any prior override so they revert to
+    /// static configuration.
+    pub fn signals_from_schedule(timestamps: &[u64], l1_block_number: u64) -> Vec<UpgradeSignal> {
+        let mut signals = Vec::with_capacity(timestamps.len());
+        for (registration_id, &activation_timestamp) in timestamps.iter().enumerate() {
+            let Some(upgrade_id) =
+                BaseUpgrade::from_contract_registration_id(registration_id as u64)
+            else {
                 warn!(
                     target: "upgrade_signal",
-                    name = %entry.name,
-                    activation_timestamp = entry.timestamp,
-                    minimum_protocol_version = %entry.protocolVersion,
-                    "contract schedule contains an upgrade unknown to this binary"
+                    registration_id,
+                    activation_timestamp,
+                    "contract schedule contains a registration unknown to this binary"
                 );
                 continue;
             };
-            if signals.iter().any(|signal| signal.upgrade_id == upgrade_id) {
-                return Err(UpgradeSignalError::duplicate_contract_entry(upgrade_id));
-            }
 
-            signals.push(UpgradeSignal {
-                upgrade_id,
-                activation_timestamp: entry.timestamp,
-                protocol_version: entry.protocolVersion,
-                l1_block_number,
-            });
+            signals.push(UpgradeSignal { upgrade_id, activation_timestamp, l1_block_number });
         }
 
-        Ok(signals)
+        signals
     }
 
-    /// Reads the full contract schedule at one pinned L1 block.
+    /// Reads the full contract schedule and minimum protocol version at one pinned L1 block.
     async fn try_read_schedule(&self) -> Result<UpgradeSignalSchedule, UpgradeSignalError> {
         let (l1_block_number, l1_block) = self.pinned_l1_block_id().await?;
-        let schedule_output = self
-            .call_at_block(IUpgradeSignal::getScheduleCall {}, l1_block, "getSchedule failed")
-            .await?;
+        let (schedule_output, min_version_output) = try_join!(
+            self.call_at_block(IUpgradeSignal::getScheduleCall {}, l1_block, "getSchedule failed"),
+            self.call_at_block(
+                IUpgradeSignal::minimumProtocolVersionCall {},
+                l1_block,
+                "minimumProtocolVersion failed",
+            ),
+        )?;
 
-        let entries = IUpgradeSignal::getScheduleCall::abi_decode_returns(schedule_output.as_ref())
-            .map_err(|error| UpgradeSignalError::decode("getSchedule decode failed", error))?;
+        let timestamps =
+            IUpgradeSignal::getScheduleCall::abi_decode_returns(schedule_output.as_ref())
+                .map_err(|error| UpgradeSignalError::decode("getSchedule decode failed", error))?;
+        let min_protocol_version = IUpgradeSignal::minimumProtocolVersionCall::abi_decode_returns(
+            min_version_output.as_ref(),
+        )
+        .map_err(|error| {
+            UpgradeSignalError::decode("minimumProtocolVersion decode failed", error)
+        })?;
 
-        let signals = Self::signals_from_entries(entries, l1_block_number)?;
-        Ok(UpgradeSignalSchedule::new(signals).with_l1_block_number(l1_block_number))
+        let signals = Self::signals_from_schedule(&timestamps, l1_block_number);
+        Ok(UpgradeSignalSchedule::new(signals)
+            .with_min_protocol_version(min_protocol_version)
+            .with_l1_block_number(l1_block_number))
     }
 
     /// Reads the whole upgrade signal schedule registered in the contract.
     ///
-    /// The schedule is read with one `getSchedule` call at a pinned L1 block and covers every
-    /// registered upgrade known to this binary. A failure records `l1_read_errors_total` for
-    /// every contract-backed upgrade.
+    /// The schedule and its minimum protocol version are read at one pinned L1 block and cover
+    /// every registered upgrade known to this binary. A failure records `l1_read_errors_total`
+    /// for every registry-addressable upgrade.
     pub async fn read_schedule(
         &self,
         metrics_layers: &[UpgradeSignalMetricLayer],
@@ -166,7 +169,7 @@ impl AlloyUpgradeSignalReader {
             Err(error) => {
                 UpgradeSignalMetrics::record_l1_read_errors_for_layers(
                     metrics_layers,
-                    &BaseUpgrade::CONTRACT_VARIANTS,
+                    &BaseUpgrade::REGISTRY_VARIANTS,
                 );
                 Err(error)
             }
@@ -206,9 +209,9 @@ impl AlloyUpgradeSignalReader {
 
     /// Reads the schedule, tolerating read failures.
     ///
-    /// Records `l1_read_errors_total` for every contract-backed upgrade and returns an empty
-    /// schedule on failure. Intended for the live metrics poller, which must not abort the node
-    /// because a schedule read failed.
+    /// Records `l1_read_errors_total` for every registry-addressable upgrade and returns an
+    /// empty schedule on failure. Intended for the live metrics poller, which must not abort the
+    /// node because a schedule read failed.
     pub async fn read_schedule_tolerant(
         &self,
         metrics_layers: &[UpgradeSignalMetricLayer],
@@ -218,7 +221,7 @@ impl AlloyUpgradeSignalReader {
             Err(error) => {
                 UpgradeSignalMetrics::record_l1_read_errors_for_layers(
                     metrics_layers,
-                    &BaseUpgrade::CONTRACT_VARIANTS,
+                    &BaseUpgrade::REGISTRY_VARIANTS,
                 );
                 warn!(
                     target: "upgrade_signal",
@@ -233,26 +236,11 @@ impl AlloyUpgradeSignalReader {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{B256, U256};
-
     use super::*;
 
-    fn entry(name: &str, timestamp: u64, protocol_version: u64) -> IUpgradeSignal::Upgrade {
-        IUpgradeSignal::Upgrade {
-            name: name.to_string(),
-            timestamp,
-            protocolVersion: U256::from(protocol_version),
-            scheduleId: B256::ZERO,
-        }
-    }
-
     #[test]
-    fn maps_known_entries_to_signals() {
-        let signals = AlloyUpgradeSignalReader::signals_from_entries(
-            vec![entry("azul", 42, 7), entry("beryl", 0, 8)],
-            11,
-        )
-        .unwrap();
+    fn maps_registration_ids_to_signals() {
+        let signals = AlloyUpgradeSignalReader::signals_from_schedule(&[42, 0, 84], 11);
 
         assert_eq!(
             signals,
@@ -260,13 +248,16 @@ mod tests {
                 UpgradeSignal {
                     upgrade_id: BaseUpgrade::Azul,
                     activation_timestamp: 42,
-                    protocol_version: U256::from(7),
                     l1_block_number: 11,
                 },
                 UpgradeSignal {
                     upgrade_id: BaseUpgrade::Beryl,
                     activation_timestamp: 0,
-                    protocol_version: U256::from(8),
+                    l1_block_number: 11,
+                },
+                UpgradeSignal {
+                    upgrade_id: BaseUpgrade::Cobalt,
+                    activation_timestamp: 84,
                     l1_block_number: 11,
                 },
             ]
@@ -274,43 +265,35 @@ mod tests {
     }
 
     #[test]
-    fn skips_unknown_entries() {
-        let signals = AlloyUpgradeSignalReader::signals_from_entries(
-            vec![entry("diamond", 42, 9), entry("azul", 42, 7)],
-            11,
-        )
-        .unwrap();
+    fn skips_unknown_registrations() {
+        // The registry is append-only, so an index past the known table is an upgrade newer than
+        // this binary; known registrations before it still map.
+        let known = BaseUpgrade::REGISTRY_VARIANTS.len();
+        let mut timestamps = vec![0; known];
+        timestamps[0] = 42;
+        timestamps.push(99);
 
-        assert_eq!(signals.len(), 1);
+        let signals = AlloyUpgradeSignalReader::signals_from_schedule(&timestamps, 11);
+
+        assert_eq!(signals.len(), known);
         assert_eq!(signals[0].upgrade_id, BaseUpgrade::Azul);
+        assert_eq!(signals[0].activation_timestamp, 42);
+        assert!(signals.iter().all(|signal| signal.activation_timestamp != 99));
     }
 
     #[test]
-    fn skips_non_canonical_alias_entries() {
-        // Contract entries must use the canonical contract ID; execution-hardfork aliases are
-        // reserved for fork-name resolution and are not valid contract registrations.
-        let signals = AlloyUpgradeSignalReader::signals_from_entries(
-            vec![entry("osaka", 42, 7), entry("azul", 84, 8)],
-            11,
-        )
-        .unwrap();
+    fn maps_partial_schedules() {
+        // A registry with fewer registrations than this binary knows yields signals only for the
+        // registered prefix.
+        let signals = AlloyUpgradeSignalReader::signals_from_schedule(&[42], 11);
 
-        assert_eq!(signals.len(), 1);
-        assert_eq!(signals[0].upgrade_id, BaseUpgrade::Azul);
-        assert_eq!(signals[0].activation_timestamp, 84);
-    }
-
-    #[test]
-    fn rejects_duplicate_canonical_entries() {
-        let error = AlloyUpgradeSignalReader::signals_from_entries(
-            vec![entry("azul", 42, 7), entry("azul", 84, 8)],
-            11,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error,
-            UpgradeSignalError::DuplicateContractEntry { upgrade_id: BaseUpgrade::Azul }
-        ));
+        assert_eq!(
+            signals,
+            vec![UpgradeSignal {
+                upgrade_id: BaseUpgrade::Azul,
+                activation_timestamp: 42,
+                l1_block_number: 11,
+            }]
+        );
     }
 }

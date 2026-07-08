@@ -104,7 +104,6 @@ impl UpgradeSignalRuntimeApplier {
                 upgrade_id: signal.upgrade_id.contract_id().to_string(),
                 action,
                 activation_timestamp: signal.activation_timestamp,
-                minimum_protocol_version: signal.protocol_version.to_string(),
                 l1_block_number: signal.l1_block_number,
             });
         }
@@ -135,7 +134,6 @@ impl UpgradeSignalRuntimeApplier {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::U256;
     use base_common_genesis::{
         BaseUpgrade, RuntimeUpgradeRegistry, UpgradeActivation, UpgradeActivationSink,
     };
@@ -150,7 +148,6 @@ mod tests {
                 .map(|(upgrade_id, activation_timestamp)| UpgradeSignal {
                     upgrade_id: *upgrade_id,
                     activation_timestamp: *activation_timestamp,
-                    protocol_version: U256::from(7),
                     l1_block_number: 11,
                 })
                 .collect(),
@@ -265,7 +262,6 @@ mod tests {
                 .map(|(upgrade_id, activation_timestamp)| crate::UpgradeSignal {
                     upgrade_id: *upgrade_id,
                     activation_timestamp: *activation_timestamp,
-                    protocol_version: U256::from(7),
                     l1_block_number,
                 })
                 .collect(),

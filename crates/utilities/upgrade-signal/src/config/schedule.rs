@@ -11,7 +11,8 @@ use crate::{
     error::UpgradeSignalError,
     metrics::{UpgradeSignalMetricLayer, UpgradeSignalMetrics},
     runtime::{UpgradeSignalRuntimeApplier, UpgradeSignalRuntimeValidation},
-    state::{UpgradeSignal, UpgradeSignalSchedule},
+    state::UpgradeSignalSchedule,
+    version::ProtocolVersion,
 };
 
 /// Configuration for reading contract-backed upgrades from an L1 upgrade signal contract.
@@ -23,7 +24,7 @@ pub struct UpgradeSignalConfig {
     pub mode: UpgradeSignalMode,
     /// L1 block tag used to read the contract.
     pub l1_block_tag: BlockNumberOrTag,
-    /// Node protocol version supported by this binary.
+    /// Node protocol version supported by this binary, in the packed-semver contract encoding.
     pub node_protocol_version: U256,
 }
 
@@ -34,7 +35,7 @@ impl UpgradeSignalConfig {
             contract_address,
             mode: UpgradeSignalMode::MetricsOnly,
             l1_block_tag: BlockNumberOrTag::Finalized,
-            node_protocol_version: U256::from(UpgradeSignalDefaults::NODE_PROTOCOL_VERSION),
+            node_protocol_version: UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode(),
         }
     }
 
@@ -44,68 +45,32 @@ impl UpgradeSignalConfig {
             .with_block_tag(self.l1_block_tag)
     }
 
-    /// Returns true if this node supports the minimum protocol version attached to `signal`.
-    pub fn supports_signal_protocol_version(&self, signal: &UpgradeSignal) -> bool {
-        signal.protocol_version <= self.node_protocol_version
+    /// Returns true if this node supports the schedule's minimum protocol version.
+    pub fn supports_schedule_protocol_version(&self, schedule: &UpgradeSignalSchedule) -> bool {
+        schedule.min_protocol_version <= self.node_protocol_version
     }
 
-    /// Returns an error if a positive activation timestamp omits its minimum protocol version.
+    /// Returns an error if this binary cannot support the schedule's minimum protocol version.
     ///
-    /// This malformed-signal check applies to every signal read from L1.
-    pub fn validate_signal_has_protocol_version(
+    /// The contract announces one packed-semver minimum for the whole schedule. The gate is
+    /// fail-closed only for schedules carrying a scheduled activation: a node too old for the
+    /// announced minimum must not follow new activations, but a schedule without any (all
+    /// timestamps `0`) only clears or leaves upgrades untouched, and rejecting it would let a
+    /// stale minimum brick restarts without protecting anything.
+    pub fn validate_schedule_protocol_version(
         &self,
-        signal: &UpgradeSignal,
+        schedule: &UpgradeSignalSchedule,
     ) -> Result<(), UpgradeSignalError> {
-        if signal.activation_timestamp > 0 && signal.protocol_version == U256::ZERO {
-            return Err(UpgradeSignalError::missing_protocol_version(signal.upgrade_id));
-        }
-
-        Ok(())
-    }
-
-    /// Returns an error if this binary cannot support the signal's minimum protocol version.
-    ///
-    /// Signals that clear an upgrade (activation timestamp `0`) are always supported, so a node can
-    /// process a clear for an upgrade it does not implement.
-    pub fn validate_signal_supported_protocol_version(
-        &self,
-        signal: &UpgradeSignal,
-    ) -> Result<(), UpgradeSignalError> {
-        if signal.activation_timestamp == 0 {
-            return Ok(());
-        }
-
-        if self.supports_signal_protocol_version(signal) {
+        if self.supports_schedule_protocol_version(schedule)
+            || !schedule.signals.iter().any(|signal| signal.activation_timestamp > 0)
+        {
             return Ok(());
         }
 
         Err(UpgradeSignalError::unsupported_protocol_version(
-            signal.upgrade_id,
-            signal.protocol_version,
-            self.node_protocol_version,
+            ProtocolVersion::decode(schedule.min_protocol_version),
+            ProtocolVersion::decode(self.node_protocol_version),
         ))
-    }
-
-    /// Validates the minimum protocol version attached to one signal (presence and support).
-    pub fn validate_signal_protocol_version(
-        &self,
-        signal: &UpgradeSignal,
-    ) -> Result<(), UpgradeSignalError> {
-        self.validate_signal_has_protocol_version(signal)?;
-        self.validate_signal_supported_protocol_version(signal)
-    }
-
-    /// Validates the minimum protocol version of every signal in the schedule (presence and
-    /// support).
-    pub fn validate_schedule_protocol_versions(
-        &self,
-        schedule: &UpgradeSignalSchedule,
-    ) -> Result<(), UpgradeSignalError> {
-        for signal in &schedule.signals {
-            self.validate_signal_protocol_version(signal)?;
-        }
-
-        Ok(())
     }
 
     /// Reads the L1 startup schedule, validates runtime invariants, and applies it to both sinks.
@@ -165,20 +130,27 @@ impl UpgradeSignalConfig {
             .await?;
 
         UpgradeSignalMetrics::record_schedule_for_layers(metrics_layers, &schedule);
+        info!(
+            target: "upgrade_signal",
+            context = log_context,
+            minimum_protocol_version = %ProtocolVersion::decode(schedule.min_protocol_version),
+            node_protocol_version = %ProtocolVersion::decode(self.node_protocol_version),
+            l1_block_number = ?schedule.l1_block_number,
+            registered_upgrades = schedule.signals.len(),
+            "read dynamic upgrade signal schedule"
+        );
         for signal in &schedule.signals {
             info!(
                 target: "upgrade_signal",
                 context = log_context,
                 upgrade_id = %signal.upgrade_id.contract_id(),
                 activation_timestamp = signal.activation_timestamp,
-                minimum_protocol_version = %signal.protocol_version,
-                node_protocol_version = %self.node_protocol_version,
                 l1_block_number = signal.l1_block_number,
                 "read dynamic upgrade signal"
             );
         }
 
-        self.validate_schedule_protocol_versions(&schedule)?;
+        self.validate_schedule_protocol_version(&schedule)?;
 
         Ok(schedule)
     }
@@ -189,13 +161,21 @@ mod tests {
     use alloy_primitives::{U256, address};
     use alloy_rpc_types_eth::BlockNumberOrTag;
     use base_common_genesis::BaseUpgrade;
-    use rstest::rstest;
 
     use super::*;
-    use crate::state::{UpgradeSignal, UpgradeSignalSchedule};
+    use crate::state::UpgradeSignal;
 
     fn config() -> UpgradeSignalConfig {
         UpgradeSignalConfig::new(address!("0000000000000000000000000000000000000001"))
+    }
+
+    fn schedule(activation_timestamp: u64, min_protocol_version: U256) -> UpgradeSignalSchedule {
+        UpgradeSignalSchedule::new(vec![UpgradeSignal {
+            upgrade_id: BaseUpgrade::Azul,
+            activation_timestamp,
+            l1_block_number: 1,
+        }])
+        .with_min_protocol_version(min_protocol_version)
     }
 
     #[test]
@@ -203,100 +183,48 @@ mod tests {
         assert_eq!(config().l1_block_tag, BlockNumberOrTag::Finalized);
     }
 
-    fn signal(protocol_version: U256) -> UpgradeSignal {
-        UpgradeSignal {
-            upgrade_id: BaseUpgrade::Azul,
-            activation_timestamp: 42,
-            protocol_version,
-            l1_block_number: 1,
-        }
-    }
-
     #[test]
-    fn accepts_signal_at_node_protocol_version() {
-        let config = config();
-
-        assert!(
-            config.validate_signal_protocol_version(&signal(config.node_protocol_version)).is_ok()
+    fn defaults_to_packed_node_protocol_version() {
+        assert_eq!(
+            config().node_protocol_version,
+            UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode()
         );
     }
 
     #[test]
-    fn rejects_signal_above_node_protocol_version() {
+    fn accepts_schedule_at_node_protocol_version() {
         let config = config();
-        let minimum_protocol_version = config.node_protocol_version + U256::from(1);
+
+        assert!(
+            config
+                .validate_schedule_protocol_version(&schedule(42, config.node_protocol_version))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn accepts_schedule_without_declared_minimum() {
+        assert!(config().validate_schedule_protocol_version(&schedule(42, U256::ZERO)).is_ok());
+    }
+
+    #[test]
+    fn rejects_schedule_above_node_protocol_version() {
+        let config = config();
+        let minimum = ProtocolVersion::new(2, 0, 0).encode();
 
         assert!(matches!(
-            config.validate_signal_protocol_version(&signal(minimum_protocol_version)).unwrap_err(),
+            config.validate_schedule_protocol_version(&schedule(42, minimum)).unwrap_err(),
             crate::UpgradeSignalError::UnsupportedProtocolVersion { .. }
         ));
     }
 
     #[test]
-    fn rejects_positive_signal_without_protocol_version() {
-        assert!(matches!(
-            config().validate_signal_protocol_version(&signal(U256::ZERO)).unwrap_err(),
-            crate::UpgradeSignalError::MissingProtocolVersion(_)
-        ));
-    }
-
-    #[test]
-    fn schedule_validation_rejects_missing_protocol_version() {
+    fn allows_unscheduled_schedule_with_unsupported_protocol_version() {
+        // A schedule without any positive activation only clears or leaves upgrades untouched,
+        // so an unsupported minimum must not brick it.
         let config = config();
-        let schedule = UpgradeSignalSchedule::new(vec![
-            signal(config.node_protocol_version),
-            UpgradeSignal {
-                upgrade_id: BaseUpgrade::Beryl,
-                activation_timestamp: 5,
-                protocol_version: U256::ZERO,
-                l1_block_number: 1,
-            },
-        ]);
+        let minimum = ProtocolVersion::new(2, 0, 0).encode();
 
-        assert!(matches!(
-            config.validate_schedule_protocol_versions(&schedule).unwrap_err(),
-            crate::UpgradeSignalError::MissingProtocolVersion(_)
-        ));
-    }
-
-    #[test]
-    fn schedule_validation_rejects_unsupported_protocol_version() {
-        let config = config();
-        let schedule = UpgradeSignalSchedule::new(vec![
-            UpgradeSignal {
-                upgrade_id: BaseUpgrade::Azul,
-                activation_timestamp: 42,
-                protocol_version: config.node_protocol_version,
-                l1_block_number: 1,
-            },
-            UpgradeSignal {
-                upgrade_id: BaseUpgrade::Beryl,
-                activation_timestamp: 42,
-                protocol_version: config.node_protocol_version + U256::from(1),
-                l1_block_number: 1,
-            },
-        ]);
-
-        assert!(matches!(
-            config.validate_schedule_protocol_versions(&schedule).unwrap_err(),
-            crate::UpgradeSignalError::UnsupportedProtocolVersion { .. }
-        ));
-    }
-
-    #[rstest]
-    #[case(BaseUpgrade::Azul)]
-    #[case(BaseUpgrade::Beryl)]
-    fn schedule_validation_allows_clear_with_unsupported_protocol_version(
-        #[case] upgrade_id: BaseUpgrade,
-    ) {
-        let config = config();
-        let schedule = UpgradeSignalSchedule::new(vec![UpgradeSignal {
-            upgrade_id,
-            activation_timestamp: 0,
-            protocol_version: config.node_protocol_version + U256::from(1),
-            l1_block_number: 1,
-        }]);
-
-        assert!(config.validate_schedule_protocol_versions(&schedule).is_ok());
+        assert!(config.validate_schedule_protocol_version(&schedule(0, minimum)).is_ok());
     }
 }

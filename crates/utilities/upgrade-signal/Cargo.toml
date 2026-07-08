@@ -27,7 +27,7 @@ url.workspace = true
 eyre.workspace = true
 tracing.workspace = true
 metrics = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "macros"] }
 thiserror = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive", "std"] }
@@ -35,6 +35,3 @@ serde = { workspace = true, features = ["derive", "std"] }
 [features]
 default = []
 metrics = [ "base-metrics/metrics", "dep:metrics" ]
-
-[dev-dependencies]
-rstest.workspace = true

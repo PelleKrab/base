@@ -646,7 +646,7 @@ mod tests {
     use std::{path::PathBuf, process::Command};
 
     use alloy_chains::Chain;
-    use alloy_primitives::{B256, U256, address};
+    use alloy_primitives::{B256, address};
     use base_common_genesis::BaseUpgrade;
     use clap::{Args, Parser};
     use rstest::rstest;
@@ -712,7 +712,6 @@ mod tests {
                 .map(|(upgrade_id, activation_timestamp)| base_upgrade_signal::UpgradeSignal {
                     upgrade_id: *upgrade_id,
                     activation_timestamp: *activation_timestamp,
-                    protocol_version: U256::from(7),
                     l1_block_number: 1,
                 })
                 .collect(),

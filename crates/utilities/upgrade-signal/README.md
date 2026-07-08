@@ -2,12 +2,14 @@
 
 Shared utilities for reading network upgrade activation signals from L1.
 
-The crate reads the full upgrade schedule from an L1 contract with one `getSchedule` call pinned
-to a single L1 block (finalized by default). Every registered upgrade whose canonical contract ID
-is known to this binary is decoded into a signal carrying its activation timestamp and minimum
-node protocol version; entries with unknown names are skipped, and duplicate registrations of the
-same upgrade are rejected as malformed contract data. Metrics are recorded for both startup reads
-and live signal changes.
+The crate reads the full upgrade schedule from the L1 `ProtocolVersions` contract with one
+`getSchedule` call plus one `minimumProtocolVersion` call, both pinned to a single L1 block
+(finalized by default). `getSchedule` returns one `uint64` activation timestamp per registered
+upgrade, ordered by registration ID; upgrade names live off-chain, and each ID is resolved to a
+`BaseUpgrade` through the node-side `BaseUpgrade::from_contract_registration_id` table.
+Registrations unknown to this binary are skipped with a warning — the registry is append-only, so
+they can only be upgrades newer than this binary. Metrics are recorded for both startup reads and
+live signal changes.
 
 Three graduated rollout modes are supported:
 
@@ -18,29 +20,24 @@ Three graduated rollout modes are supported:
 
 ## Protocol Versions
 
-The contract exposes protocol versions as `uint256`, so this crate reads them as `U256`. The value
-is not semver onchain.
+The contract announces one global `minimumProtocolVersion` for the whole schedule as a
+packed-semver `uint256` ([`ProtocolVersion`](src/version.rs), OP-stack `v0` byte layout). The
+node advertises its own supported version with
+[`UpgradeSignalDefaults::NODE_PROTOCOL_VERSION`](src/config/mod.rs), currently `1.1.0`.
 
-The node advertises its supported level with
-[`UpgradeSignalDefaults::NODE_PROTOCOL_VERSION`](src/config/mod.rs). A signal is supported when:
-
-- the activation timestamp is positive
-- the signal also provides a non-zero protocol version
-- the signaled minimum protocol version is less than or equal to the node's supported protocol
-  version
+A schedule is supported when its minimum protocol version is less than or equal to the node's
+supported version. The gate is fail-closed only for schedules that carry a scheduled activation:
+a schedule whose timestamps are all `0` cannot activate anything, so an unsupported minimum logs
+and records metrics but does not block it — a stale minimum must not brick restarts. `0` means
+the contract declares no minimum.
 
 ## Upgrade Timestamps
 
-Each registered upgrade carries an activation timestamp in the contract schedule, exposed as
-`uint64`.
+`getSchedule` exposes one `uint64` activation timestamp per registration ID:
 
-The timestamp semantics are:
-
-- `0` means "no activation is currently scheduled"
+- `0` means "registered, but no activation is currently scheduled"
 - any positive value is an L2 activation timestamp for that upgrade
-
-The crate validates timestamps and protocol versions together. A positive timestamp without a
-minimum protocol version is rejected.
+- upgrades not yet registered are absent from the array and keep their static configuration
 
 ## Schedule Validation
 
