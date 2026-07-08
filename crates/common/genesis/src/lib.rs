@@ -29,9 +29,9 @@ pub use system::{
 
 mod chain;
 pub use chain::{
-    AddressList, BaseUpgrade, BaseUpgradeConfig, Roles, RuntimeUpgradeRegistry,
-    StaleRuntimeUpgradeWrite, UpgradeActivation, UpgradeActivationOverrides, UpgradeActivationSink,
-    UpgradeConfig,
+    AddressList, BaseUpgrade, BaseUpgradeConfig, ChainRuntimeUpgrades, Roles,
+    RuntimeUpgradeRegistry, StaleRuntimeUpgradeWrite, UpgradeActivation,
+    UpgradeActivationOverrides, UpgradeActivationSink, UpgradeConfig,
 };
 
 mod genesis;

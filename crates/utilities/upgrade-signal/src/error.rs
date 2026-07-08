@@ -1,5 +1,7 @@
 //! Upgrade signal error types.
 
+use base_common_genesis::{BaseUpgrade, StaleRuntimeUpgradeWrite};
+
 /// Error returned by upgrade signal readers.
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeSignalError {
@@ -19,18 +21,24 @@ pub enum UpgradeSignalError {
         /// Decode error string.
         error: String,
     },
+    /// The contract schedule registered the same upgrade ID more than once.
+    #[error("contract schedule contains duplicate entries for upgrade {upgrade_id}")]
+    DuplicateContractEntry {
+        /// Upgrade registered more than once.
+        upgrade_id: BaseUpgrade,
+    },
     /// A positive activation timestamp was not paired with a minimum node protocol version.
     #[error(
         "upgrade signal for {0} has an activation timestamp but no minimum node protocol version"
     )]
-    MissingProtocolVersion(String),
+    MissingProtocolVersion(BaseUpgrade),
     /// The contract requires a newer node protocol version than this binary supports.
     #[error(
         "upgrade signal for {upgrade_id} requires node protocol version {minimum_protocol_version}, but this binary supports {node_protocol_version}"
     )]
     UnsupportedProtocolVersion {
-        /// Upgrade ID whose signal required a newer protocol version.
-        upgrade_id: String,
+        /// Upgrade whose signal required a newer protocol version.
+        upgrade_id: BaseUpgrade,
         /// Minimum node protocol version read from L1.
         minimum_protocol_version: String,
         /// Node protocol version supported by this binary.
@@ -47,48 +55,27 @@ pub enum UpgradeSignalError {
         "upgrade signal for {upgrade_id} would retroactively change an upgrade activated at {activated_timestamp} (new activation: {new_activation:?})"
     )]
     RetroactiveUpgradeChange {
-        /// Upgrade ID whose activation would be rewritten.
-        upgrade_id: String,
+        /// Upgrade whose activation would be rewritten.
+        upgrade_id: BaseUpgrade,
         /// Effective activation timestamp that already passed.
         activated_timestamp: u64,
         /// Activation timestamp signaled by the contract, `None` for a clear.
         new_activation: Option<u64>,
     },
-    /// A signal introduces an activation timestamp that is not in the future.
-    #[error(
-        "upgrade signal for {upgrade_id} sets a non-future activation timestamp {new_timestamp} (current time: {now})"
-    )]
-    RetroactiveActivationTimestamp {
-        /// Upgrade ID whose signaled activation is not in the future.
-        upgrade_id: String,
-        /// Activation timestamp signaled by the contract.
-        new_timestamp: u64,
-        /// Wall-clock unix timestamp used for validation.
-        now: u64,
-    },
     /// A schedule replace was rejected because a newer schedule was already applied.
-    #[error(
-        "stale upgrade signal schedule for chain {chain_id}: read at L1 block {attempted_l1_block} but block {applied_l1_block} already applied"
-    )]
-    StaleSchedule {
-        /// L2 chain ID whose registry replace was rejected.
-        chain_id: u64,
-        /// L1 block number the rejected schedule was read at.
-        attempted_l1_block: u64,
-        /// L1 block number of the schedule already applied.
-        applied_l1_block: u64,
-    },
+    #[error(transparent)]
+    StaleSchedule(#[from] StaleRuntimeUpgradeWrite),
     /// A schedule would activate an upgrade out of fork-ladder order.
     #[error(
         "upgrade signal schedule is not monotonic: {upgrade_id} would activate at {activation_timestamp} but the earlier upgrade {previous_upgrade_id} activates at {previous_activation_timestamp:?}"
     )]
     NonMonotonicSchedule {
-        /// Upgrade ID whose effective activation is out of order.
-        upgrade_id: String,
+        /// Upgrade whose effective activation is out of order.
+        upgrade_id: BaseUpgrade,
         /// Effective activation timestamp of the out-of-order upgrade.
         activation_timestamp: u64,
         /// Earlier fork-ladder upgrade the activation conflicts with.
-        previous_upgrade_id: String,
+        previous_upgrade_id: BaseUpgrade,
         /// Effective activation of the earlier upgrade, `None` when unscheduled.
         previous_activation_timestamp: Option<u64>,
     },
@@ -105,14 +92,19 @@ impl UpgradeSignalError {
         Self::Decode { context, error: error.to_string() }
     }
 
+    /// Creates a duplicate contract entry error.
+    pub const fn duplicate_contract_entry(upgrade_id: BaseUpgrade) -> Self {
+        Self::DuplicateContractEntry { upgrade_id }
+    }
+
     /// Creates a missing protocol version error.
-    pub const fn missing_protocol_version(upgrade_id: String) -> Self {
+    pub const fn missing_protocol_version(upgrade_id: BaseUpgrade) -> Self {
         Self::MissingProtocolVersion(upgrade_id)
     }
 
     /// Creates an unsupported protocol version error.
     pub fn unsupported_protocol_version(
-        upgrade_id: String,
+        upgrade_id: BaseUpgrade,
         minimum_protocol_version: impl ToString,
         node_protocol_version: impl ToString,
     ) -> Self {
@@ -130,36 +122,18 @@ impl UpgradeSignalError {
 
     /// Creates a retroactive upgrade change error.
     pub const fn retroactive_upgrade_change(
-        upgrade_id: String,
+        upgrade_id: BaseUpgrade,
         activated_timestamp: u64,
         new_activation: Option<u64>,
     ) -> Self {
         Self::RetroactiveUpgradeChange { upgrade_id, activated_timestamp, new_activation }
     }
 
-    /// Creates a retroactive activation timestamp error.
-    pub const fn retroactive_activation_timestamp(
-        upgrade_id: String,
-        new_timestamp: u64,
-        now: u64,
-    ) -> Self {
-        Self::RetroactiveActivationTimestamp { upgrade_id, new_timestamp, now }
-    }
-
-    /// Creates a stale schedule error from a rejected registry write.
-    pub const fn stale_schedule(stale: base_common_genesis::StaleRuntimeUpgradeWrite) -> Self {
-        Self::StaleSchedule {
-            chain_id: stale.chain_id,
-            attempted_l1_block: stale.attempted_l1_block,
-            applied_l1_block: stale.applied_l1_block,
-        }
-    }
-
     /// Creates a non-monotonic schedule error.
     pub const fn non_monotonic_schedule(
-        upgrade_id: String,
+        upgrade_id: BaseUpgrade,
         activation_timestamp: u64,
-        previous_upgrade_id: String,
+        previous_upgrade_id: BaseUpgrade,
         previous_activation_timestamp: Option<u64>,
     ) -> Self {
         Self::NonMonotonicSchedule {

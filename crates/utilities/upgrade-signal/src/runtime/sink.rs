@@ -50,17 +50,15 @@ impl UpgradeActivationSink for RuntimeRegistrySink {
 
         // The runtime registry mirrors the latest authoritative L1 schedule for this chain, so a
         // refresh replaces the chain's entire override set instead of merging into prior state.
+        // An unpinned non-empty replace cannot prove freshness, so it is pinned to block zero and
+        // loses to any previously pinned schedule.
         match self.l1_block_number {
-            Some(l1_block_number) => {
-                RuntimeUpgradeRegistry::try_replace_overrides(
-                    self.chain_id,
-                    updates,
-                    l1_block_number,
-                )
-                .map_err(UpgradeSignalError::stale_schedule)?;
-            }
             None if updates.is_empty() => RuntimeUpgradeRegistry::clear_chain(self.chain_id),
-            None => RuntimeUpgradeRegistry::replace_overrides(self.chain_id, updates),
+            block => RuntimeUpgradeRegistry::try_replace_overrides(
+                self.chain_id,
+                updates,
+                block.unwrap_or_default(),
+            )?,
         }
 
         Ok(())
@@ -293,11 +291,13 @@ mod tests {
 
         assert!(matches!(
             error,
-            crate::UpgradeSignalError::StaleSchedule {
-                attempted_l1_block: 19,
-                applied_l1_block: 20,
-                ..
-            }
+            crate::UpgradeSignalError::StaleSchedule(
+                base_common_genesis::StaleRuntimeUpgradeWrite {
+                    attempted_l1_block: 19,
+                    applied_l1_block: 20,
+                    ..
+                }
+            )
         ));
         // The newer schedule stays applied.
         assert_eq!(
@@ -325,11 +325,13 @@ mod tests {
 
         assert!(matches!(
             error,
-            crate::UpgradeSignalError::StaleSchedule {
-                attempted_l1_block: 19,
-                applied_l1_block: 20,
-                ..
-            }
+            crate::UpgradeSignalError::StaleSchedule(
+                base_common_genesis::StaleRuntimeUpgradeWrite {
+                    attempted_l1_block: 19,
+                    applied_l1_block: 20,
+                    ..
+                }
+            )
         ));
         assert_eq!(
             RuntimeUpgradeRegistry::activation(chain_id, BaseUpgrade::Azul),

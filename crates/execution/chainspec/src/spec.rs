@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec, vec::Vec};
 
 use alloy_chains::Chain;
 use alloy_consensus::{BlockHeader, Header, proofs::storage_root_unhashed};
@@ -290,12 +290,9 @@ impl BaseChainSpec {
 
     /// Returns the runtime-aware activation condition for a hardfork.
     ///
-    /// This is the execution fork-check hot path: when the chain has no runtime overrides (the
-    /// common case), it resolves against the static schedule without any allocation.
+    /// This is the execution fork-check hot path: it takes one registry read lock and resolves
+    /// against the static schedule without any allocation when no override matches.
     pub fn fork<H: Hardfork>(&self, fork: H) -> ForkCondition {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.fork(fork);
-        }
         self.runtime_fork_condition(&fork).unwrap_or_else(|| self.inner.fork(fork))
     }
 
@@ -332,20 +329,25 @@ impl BaseChainSpec {
         activations
     }
 
-    /// Returns hardforks with runtime overrides materialized into the schedule.
-    pub fn runtime_hardforks(&self) -> ChainHardforks {
+    /// Returns hardforks with the given runtime overrides materialized into the schedule.
+    pub fn runtime_hardforks_with(&self, overrides: &UpgradeActivationOverrides) -> ChainHardforks {
         let mut hardforks = self.inner.hardforks.clone();
-        if let Some(overrides) = RuntimeUpgradeRegistry::overrides(self.chain().id()) {
-            for (hardfork_id, activation) in overrides.activations {
-                let condition = match activation {
-                    UpgradeActivation::Never => ForkCondition::Never,
-                    UpgradeActivation::Timestamp(timestamp) => ForkCondition::Timestamp(timestamp),
-                };
-                Self::set_hardfork_activation_condition_for(&mut hardforks, hardfork_id, condition);
-            }
+        for (hardfork_id, activation) in &overrides.activations {
+            let condition = match activation {
+                UpgradeActivation::Never => ForkCondition::Never,
+                UpgradeActivation::Timestamp(timestamp) => ForkCondition::Timestamp(*timestamp),
+            };
+            Self::set_hardfork_activation_condition_for(&mut hardforks, *hardfork_id, condition);
         }
 
         hardforks
+    }
+
+    /// Returns hardforks with runtime overrides materialized into the schedule.
+    pub fn runtime_hardforks(&self) -> ChainHardforks {
+        self.runtime_hardforks_with(
+            &RuntimeUpgradeRegistry::overrides(self.chain().id()).unwrap_or_default(),
+        )
     }
 
     /// Returns the inner chain spec with runtime hardfork overrides materialized.
@@ -355,24 +357,49 @@ impl BaseChainSpec {
         inner
     }
 
-    /// Returns the runtime chain spec without the genesis allocation.
+    /// Returns the runtime chain spec with the given overrides, without the genesis allocation.
     ///
     /// Fork-ID, base-fee, and blob-parameter queries only read the hardfork schedule, the sealed
     /// genesis header, and fee/blob parameters — never the genesis state — so this skips cloning
     /// the genesis allocation, which dominates the cost of
     /// [`runtime_chain_spec`](Self::runtime_chain_spec) and is far too expensive for per-block
     /// call sites.
-    pub fn runtime_chain_spec_without_genesis(&self) -> ChainSpec {
+    pub fn runtime_chain_spec_without_genesis_with(
+        &self,
+        overrides: &UpgradeActivationOverrides,
+    ) -> ChainSpec {
         ChainSpec {
             chain: self.inner.chain,
             genesis: Genesis::default(),
             genesis_header: self.inner.genesis_header.clone(),
             paris_block_and_final_difficulty: self.inner.paris_block_and_final_difficulty,
-            hardforks: self.runtime_hardforks(),
+            hardforks: self.runtime_hardforks_with(overrides),
             deposit_contract: self.inner.deposit_contract,
             base_fee_params: self.inner.base_fee_params.clone(),
             prune_delete_limit: self.inner.prune_delete_limit,
             blob_params: self.inner.blob_params.clone(),
+        }
+    }
+
+    /// Returns the runtime chain spec without the genesis allocation.
+    pub fn runtime_chain_spec_without_genesis(&self) -> ChainSpec {
+        self.runtime_chain_spec_without_genesis_with(
+            &RuntimeUpgradeRegistry::overrides(self.chain().id()).unwrap_or_default(),
+        )
+    }
+
+    /// Returns the chain spec runtime-aware queries resolve against.
+    ///
+    /// This is the single fast-path guard for every fork-ID, base-fee, and blob-parameter query:
+    /// the registry is locked once, and when the chain has no runtime overrides (the common
+    /// case) the static spec is borrowed without any allocation. Only when overrides exist is a
+    /// runtime spec (without the genesis allocation) materialized.
+    pub fn effective_chain_spec(&self) -> Cow<'_, ChainSpec> {
+        match RuntimeUpgradeRegistry::overrides(self.chain().id()) {
+            Some(overrides) if !overrides.is_empty() => {
+                Cow::Owned(self.runtime_chain_spec_without_genesis_with(&overrides))
+            }
+            _ => Cow::Borrowed(&self.inner),
         }
     }
 
@@ -390,34 +417,22 @@ impl BaseChainSpec {
 
     /// Returns the runtime-aware fork ID for the given head.
     pub fn fork_id(&self, head: &Head) -> ForkId {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.fork_id(head);
-        }
-        self.runtime_chain_spec_without_genesis().fork_id(head)
+        self.effective_chain_spec().fork_id(head)
     }
 
     /// Returns the runtime-aware fork ID for the latest fork.
     pub fn latest_fork_id(&self) -> ForkId {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.latest_fork_id();
-        }
-        self.runtime_chain_spec_without_genesis().latest_fork_id()
+        self.effective_chain_spec().latest_fork_id()
     }
 
     /// Creates a runtime-aware fork filter for the block described by `head`.
     pub fn fork_filter(&self, head: Head) -> ForkFilter {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.fork_filter(head);
-        }
-        self.runtime_chain_spec_without_genesis().fork_filter(head)
+        self.effective_chain_spec().fork_filter(head)
     }
 
     /// Returns the runtime-aware fork ID for the given hardfork.
     pub fn hardfork_fork_id<HF: Hardfork + Clone>(&self, fork: HF) -> Option<ForkId> {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.hardfork_fork_id(fork);
-        }
-        self.runtime_chain_spec_without_genesis().hardfork_fork_id(fork)
+        self.effective_chain_spec().hardfork_fork_id(fork)
     }
 
     /// Recomputes the sealed genesis header from the current genesis and hardfork schedule.
@@ -603,17 +618,11 @@ impl EthChainSpec for BaseChainSpec {
     }
 
     fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.base_fee_params_at_timestamp(timestamp);
-        }
-        self.runtime_chain_spec_without_genesis().base_fee_params_at_timestamp(timestamp)
+        self.effective_chain_spec().base_fee_params_at_timestamp(timestamp)
     }
 
     fn blob_params_at_timestamp(&self, timestamp: u64) -> Option<BlobParams> {
-        if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            return self.inner.blob_params_at_timestamp(timestamp);
-        }
-        self.runtime_chain_spec_without_genesis().blob_params_at_timestamp(timestamp)
+        self.effective_chain_spec().blob_params_at_timestamp(timestamp)
     }
 
     fn deposit_contract(&self) -> Option<&DepositContract> {
@@ -662,10 +671,8 @@ impl EthChainSpec for BaseChainSpec {
             compute_jovian_base_fee(self, parent, target_timestamp).ok()
         } else if Upgrades::is_holocene_active_at_timestamp(self, parent.timestamp()) {
             decode_holocene_base_fee(self, parent, target_timestamp).ok()
-        } else if !RuntimeUpgradeRegistry::has_overrides(self.chain().id()) {
-            self.inner.next_block_base_fee(parent, target_timestamp)
         } else {
-            self.runtime_chain_spec_without_genesis().next_block_base_fee(parent, target_timestamp)
+            self.effective_chain_spec().next_block_base_fee(parent, target_timestamp)
         }
     }
 }

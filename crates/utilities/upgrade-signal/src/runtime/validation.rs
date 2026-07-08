@@ -60,6 +60,17 @@ impl UpgradeSignalRuntimeValidation {
         self
     }
 
+    /// Attaches baseline activations only when none are set, keeping a caller-provided baseline.
+    pub fn with_baseline_activations_if_unset(
+        self,
+        baseline: impl FnOnce() -> UpgradeActivationOverrides,
+    ) -> Self {
+        if self.baseline_activations.is_some() {
+            return self;
+        }
+        self.with_baseline_activations(baseline())
+    }
+
     /// Validates a schedule before it mutates the process-local runtime registry.
     pub fn validate_schedule(
         &self,
@@ -95,11 +106,13 @@ impl UpgradeSignalRuntimeValidation {
 
     /// Rejects signals that would rewrite fork history for the schedule target.
     ///
-    /// Two cases are fail-closed here: changing (moving or clearing) the activation of an
-    /// upgrade whose effective activation timestamp has already passed, and introducing an
-    /// activation timestamp that is not in the future. Both would change how blocks at or after
-    /// the affected timestamp are interpreted, diverging restarted or refreshed nodes from the
-    /// rest of the network.
+    /// One case is fail-closed here: changing (moving or clearing) the activation of an upgrade
+    /// whose effective activation timestamp has already passed, which would change how blocks at
+    /// or after that timestamp are interpreted, diverging restarted or refreshed nodes from the
+    /// rest of the network. A signal whose timestamp is already in the past is deliberately
+    /// accepted when the target has no conflicting activated history: the contract is the source
+    /// of truth, and restarting or freshly syncing nodes must be able to learn activations that
+    /// passed while they were offline.
     ///
     /// Schedule application replaces the chain's whole runtime override set, so every baseline
     /// upgrade is inspected, not just the signaled ones: an upgrade omitted from the schedule
@@ -122,14 +135,7 @@ impl UpgradeSignalRuntimeValidation {
                 .unwrap_or(*baseline_activation);
             // Post-apply, an omitted upgrade's runtime override is dropped by the registry
             // replace and its activation reverts to the baseline.
-            let new = schedule
-                .signals
-                .iter()
-                .find(|signal| signal.upgrade_id == *upgrade_id)
-                .map(|signal| {
-                    UpgradeActivation::from_timestamp(signal.positive_activation_timestamp())
-                })
-                .unwrap_or(*baseline_activation);
+            let new = Self::post_apply_activation(schedule, *upgrade_id, *baseline_activation);
             if new == current {
                 continue;
             }
@@ -138,19 +144,9 @@ impl UpgradeSignalRuntimeValidation {
                 && activated_timestamp <= now
             {
                 return Err(UpgradeSignalError::retroactive_upgrade_change(
-                    upgrade_id.contract_id().to_string(),
+                    *upgrade_id,
                     activated_timestamp,
                     new.timestamp(),
-                ));
-            }
-
-            if let Some(new_timestamp) = new.timestamp()
-                && new_timestamp <= now
-            {
-                return Err(UpgradeSignalError::retroactive_activation_timestamp(
-                    upgrade_id.contract_id().to_string(),
-                    new_timestamp,
-                    now,
                 ));
             }
         }
@@ -191,22 +187,15 @@ impl UpgradeSignalRuntimeValidation {
             let Some(baseline_activation) = baseline.activation(upgrade_id) else {
                 continue;
             };
-            let effective = schedule
-                .signals
-                .iter()
-                .find(|signal| signal.upgrade_id == upgrade_id)
-                .map(|signal| {
-                    UpgradeActivation::from_timestamp(signal.positive_activation_timestamp())
-                })
-                .unwrap_or(baseline_activation);
+            let effective = Self::post_apply_activation(schedule, upgrade_id, baseline_activation);
 
             match effective.timestamp() {
                 Some(timestamp) => {
                     if let Some(unscheduled) = previous_unscheduled {
                         return Err(UpgradeSignalError::non_monotonic_schedule(
-                            upgrade_id.contract_id().to_string(),
+                            upgrade_id,
                             timestamp,
-                            unscheduled.contract_id().to_string(),
+                            unscheduled,
                             None,
                         ));
                     }
@@ -214,9 +203,9 @@ impl UpgradeSignalRuntimeValidation {
                         && timestamp < previous_timestamp
                     {
                         return Err(UpgradeSignalError::non_monotonic_schedule(
-                            upgrade_id.contract_id().to_string(),
+                            upgrade_id,
                             timestamp,
-                            previous_id.contract_id().to_string(),
+                            previous_id,
                             Some(previous_timestamp),
                         ));
                     }
@@ -227,6 +216,21 @@ impl UpgradeSignalRuntimeValidation {
         }
 
         Ok(())
+    }
+
+    /// Returns an upgrade's effective activation after the schedule replaces the registry:
+    /// its signaled activation when present, else the baseline it reverts to.
+    fn post_apply_activation(
+        schedule: &UpgradeSignalSchedule,
+        upgrade_id: BaseUpgrade,
+        baseline_activation: UpgradeActivation,
+    ) -> UpgradeActivation {
+        schedule
+            .signals
+            .iter()
+            .find(|signal| signal.upgrade_id == upgrade_id)
+            .map(|signal| UpgradeActivation::from_timestamp(signal.positive_activation_timestamp()))
+            .unwrap_or(baseline_activation)
     }
 
     /// Returns the current wall-clock unix timestamp in seconds.
@@ -351,20 +355,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_future_activation_timestamp() {
+    fn accepts_past_activation_for_unscheduled_upgrade() {
+        // A restarting or freshly syncing node must be able to learn an activation that passed
+        // while it was offline: the contract is the source of truth.
         let chain_id = 9_200_003;
         RuntimeUpgradeRegistry::clear_chain(chain_id);
         let validation = UpgradeSignalRuntimeValidation::disabled()
             .with_baseline_activations(azul_baseline(UpgradeActivation::Never));
 
-        assert!(matches!(
-            validation.validate_schedule_at(chain_id, &azul_schedule(100), 100),
-            Err(UpgradeSignalError::RetroactiveActivationTimestamp {
-                new_timestamp: 100,
-                now: 100,
-                ..
-            })
-        ));
+        assert!(validation.validate_schedule_at(chain_id, &azul_schedule(50), 100).is_ok());
     }
 
     #[test]

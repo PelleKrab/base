@@ -61,7 +61,7 @@ impl UpgradeSignalRefresher {
             applied_upgrades = summary.applied_upgrades,
             cleared_upgrades = summary.cleared_upgrades,
             ignored_upgrades = summary.ignored_upgrades,
-            configured_upgrades = summary.configured_upgrades,
+            registered_upgrades = summary.registered_upgrades,
             "applied runtime upgrade signal schedule"
         );
 

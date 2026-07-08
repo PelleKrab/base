@@ -1,7 +1,7 @@
 use alloy_primitives::{Address, U256};
 use alloy_provider::RootProvider;
 use alloy_rpc_types_eth::BlockNumberOrTag;
-use base_common_genesis::{BaseUpgrade, UpgradeActivationSink};
+use base_common_genesis::UpgradeActivationSink;
 use tracing::info;
 use url::Url;
 
@@ -19,11 +19,6 @@ use crate::{
 pub struct UpgradeSignalConfig {
     /// L1 upgrade signal contract or proxy address.
     pub contract_address: Address,
-    /// Contract-backed upgrades tracked for metrics and diagnostics.
-    ///
-    /// The applied schedule always covers every upgrade registered in the contract; this list
-    /// does not filter application.
-    pub upgrade_ids: Vec<BaseUpgrade>,
     /// Local schedule mutation mode.
     pub mode: UpgradeSignalMode,
     /// L1 block tag used to read the contract.
@@ -33,11 +28,10 @@ pub struct UpgradeSignalConfig {
 }
 
 impl UpgradeSignalConfig {
-    /// Creates a new schedule read configuration for one contract-backed upgrade.
-    pub fn new(contract_address: Address, upgrade_id: BaseUpgrade) -> Self {
+    /// Creates a new schedule read configuration.
+    pub fn new(contract_address: Address) -> Self {
         Self {
             contract_address,
-            upgrade_ids: vec![upgrade_id],
             mode: UpgradeSignalMode::MetricsOnly,
             l1_block_tag: BlockNumberOrTag::Finalized,
             node_protocol_version: U256::from(UpgradeSignalDefaults::NODE_PROTOCOL_VERSION),
@@ -63,9 +57,7 @@ impl UpgradeSignalConfig {
         signal: &UpgradeSignal,
     ) -> Result<(), UpgradeSignalError> {
         if signal.activation_timestamp > 0 && signal.protocol_version == U256::ZERO {
-            return Err(UpgradeSignalError::missing_protocol_version(
-                signal.upgrade_id.contract_id().to_string(),
-            ));
+            return Err(UpgradeSignalError::missing_protocol_version(signal.upgrade_id));
         }
 
         Ok(())
@@ -88,7 +80,7 @@ impl UpgradeSignalConfig {
         }
 
         Err(UpgradeSignalError::unsupported_protocol_version(
-            signal.upgrade_id.contract_id().to_string(),
+            signal.upgrade_id,
             signal.protocol_version,
             self.node_protocol_version,
         ))
@@ -166,7 +158,6 @@ impl UpgradeSignalConfig {
     ) -> Result<UpgradeSignalSchedule, UpgradeSignalError> {
         let schedule = reader
             .read_schedule_with_retries(
-                &self.upgrade_ids,
                 UpgradeSignalDefaults::READ_ATTEMPTS,
                 UpgradeSignalDefaults::READ_BACKOFF,
                 metrics_layers,
@@ -197,25 +188,19 @@ impl UpgradeSignalConfig {
 mod tests {
     use alloy_primitives::{U256, address};
     use alloy_rpc_types_eth::BlockNumberOrTag;
+    use base_common_genesis::BaseUpgrade;
     use rstest::rstest;
 
     use super::*;
     use crate::state::{UpgradeSignal, UpgradeSignalSchedule};
 
-    fn upgrade(upgrade_id: &str) -> BaseUpgrade {
-        BaseUpgrade::from_contract_fork_name(upgrade_id).unwrap()
+    fn config() -> UpgradeSignalConfig {
+        UpgradeSignalConfig::new(address!("0000000000000000000000000000000000000001"))
     }
 
-    #[rstest]
-    #[case("azul")]
-    #[case("beryl")]
-    fn defaults_to_finalized_block_tag(#[case] upgrade_id: &str) {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            upgrade(upgrade_id),
-        );
-
-        assert_eq!(config.l1_block_tag, BlockNumberOrTag::Finalized);
+    #[test]
+    fn defaults_to_finalized_block_tag() {
+        assert_eq!(config().l1_block_tag, BlockNumberOrTag::Finalized);
     }
 
     fn signal(protocol_version: U256) -> UpgradeSignal {
@@ -227,28 +212,18 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case("azul")]
-    #[case("beryl")]
-    fn accepts_signal_at_node_protocol_version(#[case] upgrade_id: &str) {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            upgrade(upgrade_id),
-        );
+    #[test]
+    fn accepts_signal_at_node_protocol_version() {
+        let config = config();
 
         assert!(
             config.validate_signal_protocol_version(&signal(config.node_protocol_version)).is_ok()
         );
     }
 
-    #[rstest]
-    #[case("azul")]
-    #[case("beryl")]
-    fn rejects_signal_above_node_protocol_version(#[case] upgrade_id: &str) {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            upgrade(upgrade_id),
-        );
+    #[test]
+    fn rejects_signal_above_node_protocol_version() {
+        let config = config();
         let minimum_protocol_version = config.node_protocol_version + U256::from(1);
 
         assert!(matches!(
@@ -257,23 +232,18 @@ mod tests {
         ));
     }
 
-    #[rstest]
-    #[case("azul")]
-    #[case("beryl")]
-    fn rejects_positive_signal_without_protocol_version(#[case] upgrade_id: &str) {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            upgrade(upgrade_id),
-        );
-
+    #[test]
+    fn rejects_positive_signal_without_protocol_version() {
         assert!(matches!(
-            config.validate_signal_protocol_version(&signal(U256::ZERO)).unwrap_err(),
+            config().validate_signal_protocol_version(&signal(U256::ZERO)).unwrap_err(),
             crate::UpgradeSignalError::MissingProtocolVersion(_)
         ));
     }
 
-    fn malformed_schedule(config: &UpgradeSignalConfig) -> UpgradeSignalSchedule {
-        UpgradeSignalSchedule::new(vec![
+    #[test]
+    fn schedule_validation_rejects_missing_protocol_version() {
+        let config = config();
+        let schedule = UpgradeSignalSchedule::new(vec![
             signal(config.node_protocol_version),
             UpgradeSignal {
                 upgrade_id: BaseUpgrade::Beryl,
@@ -281,16 +251,7 @@ mod tests {
                 protocol_version: U256::ZERO,
                 l1_block_number: 1,
             },
-        ])
-    }
-
-    #[test]
-    fn schedule_validation_rejects_missing_protocol_version() {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            BaseUpgrade::Azul,
-        );
-        let schedule = malformed_schedule(&config);
+        ]);
 
         assert!(matches!(
             config.validate_schedule_protocol_versions(&schedule).unwrap_err(),
@@ -300,11 +261,7 @@ mod tests {
 
     #[test]
     fn schedule_validation_rejects_unsupported_protocol_version() {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            BaseUpgrade::Azul,
-        );
-
+        let config = config();
         let schedule = UpgradeSignalSchedule::new(vec![
             UpgradeSignal {
                 upgrade_id: BaseUpgrade::Azul,
@@ -327,17 +284,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case("azul")]
-    #[case("beryl")]
+    #[case(BaseUpgrade::Azul)]
+    #[case(BaseUpgrade::Beryl)]
     fn schedule_validation_allows_clear_with_unsupported_protocol_version(
-        #[case] upgrade_id: &str,
+        #[case] upgrade_id: BaseUpgrade,
     ) {
-        let config = UpgradeSignalConfig::new(
-            address!("0000000000000000000000000000000000000001"),
-            upgrade(upgrade_id),
-        );
+        let config = config();
         let schedule = UpgradeSignalSchedule::new(vec![UpgradeSignal {
-            upgrade_id: upgrade(upgrade_id),
+            upgrade_id,
             activation_timestamp: 0,
             protocol_version: config.node_protocol_version + U256::from(1),
             l1_block_number: 1,

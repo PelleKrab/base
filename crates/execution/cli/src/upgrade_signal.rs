@@ -1,7 +1,6 @@
 //! Execution-node upgrade signal schedule application.
 
 use alloy_provider::RootProvider;
-use base_common_genesis::BaseUpgrade;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 use base_upgrade_signal::{
@@ -126,7 +125,7 @@ impl ExecutionUpgradeSignal {
                     applied_upgrades = summary.applied_upgrades,
                     cleared_upgrades = summary.cleared_upgrades,
                     ignored_upgrades = summary.ignored_upgrades,
-                    configured_upgrades = summary.configured_upgrades,
+                    registered_upgrades = summary.registered_upgrades,
                     "refreshed execution runtime upgrade signal"
                 );
                 Ok(summary)
@@ -217,9 +216,8 @@ impl ExecutionUpgradeSignalRuntimeExtension {
     pub async fn poll_l1_signal(
         monitor: &mut UpgradeSignalMonitor,
         reader: &AlloyUpgradeSignalReader,
-        upgrade_ids: &[BaseUpgrade],
     ) {
-        let updated_upgrades = monitor.poll(reader, upgrade_ids).await;
+        let updated_upgrades = monitor.poll(reader).await;
         if updated_upgrades > 0 {
             info!(
                 target: "upgrade_signal",
@@ -244,12 +242,8 @@ impl BaseNodeExtension for ExecutionUpgradeSignalRuntimeExtension {
         };
 
         hooks.add_node_started_hook(move |ctx| {
-            let reader = config
-                .signal_config
-                .reader(RootProvider::new_http(config.l1_rpc.clone()));
-            let upgrade_ids = config.signal_config.upgrade_ids;
-            let mut monitor =
-                UpgradeSignalMonitor::new(UpgradeSignalMetricLayer::Execution, &upgrade_ids);
+            let reader = config.signal_config.reader(RootProvider::new_http(config.l1_rpc.clone()));
+            let mut monitor = UpgradeSignalMonitor::new(UpgradeSignalMetricLayer::Execution);
             let executor = ctx.task_executor;
 
             executor.spawn_with_graceful_shutdown_signal(|signal| {
@@ -264,7 +258,7 @@ impl BaseNodeExtension for ExecutionUpgradeSignalRuntimeExtension {
                             _ = interval.tick() => {
                                 tokio::select! {
                                     _ = &mut signal => break,
-                                    _ = Self::poll_l1_signal(&mut monitor, &reader, &upgrade_ids) => {}
+                                    _ = Self::poll_l1_signal(&mut monitor, &reader) => {}
                                 }
                             }
                         }

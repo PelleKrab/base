@@ -23,6 +23,8 @@ mod standard_node;
 use std::{ffi::OsString, fmt, marker::PhantomData};
 
 pub use app::CliApp;
+// Used by unit tests only.
+use base_common_genesis as _;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_core::args::RollupArgs;
 use chainspec::BaseChainSpecParser;

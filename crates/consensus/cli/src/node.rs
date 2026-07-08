@@ -407,7 +407,7 @@ impl ConsensusNodeArgs {
         startup_mode: UpgradeSignalStartupMode,
     ) -> eyre::Result<RollupNode> {
         self.validate_sequencer_key()?;
-        let upgrade_signal_config = self.config.upgrade_signal.config()?;
+        let upgrade_signal_config = self.config.upgrade_signal.config();
         if let Some(signal_config) = &upgrade_signal_config {
             let admin_rpc_enabled =
                 !self.config.rpc_flags.rpc_disabled && self.config.rpc_flags.enable_admin;
@@ -428,13 +428,9 @@ impl ConsensusNodeArgs {
         {
             // Startup validates against the pre-apply config so a contract schedule cannot
             // silently rewrite the statically configured fork history.
-            let startup_validation = if runtime_validation.baseline_activations.is_none() {
-                runtime_validation
-                    .clone()
-                    .with_baseline_activations(cfg.upgrades.contract_activations())
-            } else {
-                runtime_validation.clone()
-            };
+            let startup_validation = runtime_validation
+                .clone()
+                .with_baseline_activations_if_unset(|| cfg.upgrades.contract_activations());
             self.apply_initial_upgrade_signal(
                 &mut cfg,
                 signal_config,
@@ -446,11 +442,8 @@ impl ConsensusNodeArgs {
         // Runtime refreshes validate against the post-apply config: startup-applied contract
         // activations are the effective schedule a later refresh must not rewrite. Callers that
         // already applied startup (integrated mode) provide their own post-apply baseline.
-        let runtime_validation = if runtime_validation.baseline_activations.is_none() {
-            runtime_validation.with_baseline_activations(cfg.upgrades.contract_activations())
-        } else {
-            runtime_validation
-        };
+        let runtime_validation = runtime_validation
+            .with_baseline_activations_if_unset(|| cfg.upgrades.contract_activations());
 
         info!(
             target: "rollup_node",
@@ -703,8 +696,6 @@ mod tests {
             "http://localhost:8551",
             "--upgrade-signal.contract",
             "0x0000000000000000000000000000000000000001",
-            "--upgrade-signal.upgrade-id",
-            "azul",
         ])
         .args;
 
@@ -712,7 +703,6 @@ mod tests {
             args.upgrade_signal.contract_address,
             Some(address!("0000000000000000000000000000000000000001"))
         );
-        assert_eq!(args.upgrade_signal.upgrade_ids, ["azul"]);
     }
 
     fn upgrade_schedule(signals: &[(BaseUpgrade, u64)]) -> UpgradeSignalSchedule {

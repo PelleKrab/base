@@ -1,7 +1,6 @@
 //! Upgrade signal metrics observer actor.
 
 use alloy_provider::RootProvider;
-use base_common_genesis::BaseUpgrade;
 use base_upgrade_signal::{
     AlloyUpgradeSignalReader, UpgradeSignalConfig, UpgradeSignalDefaults, UpgradeSignalError,
     UpgradeSignalMetricLayer, UpgradeSignalMonitor, UpgradeSignalRefresher,
@@ -69,8 +68,6 @@ impl UpgradeSignalNodeConfig {
 pub struct UpgradeSignalMetricsActor {
     /// L1 upgrade signal reader.
     pub reader: AlloyUpgradeSignalReader,
-    /// Contract-backed upgrades read from the L1 contract.
-    pub upgrade_ids: Vec<BaseUpgrade>,
     /// Live metrics state.
     pub monitor: UpgradeSignalMonitor,
     /// Cancellation token shared with the rollup node.
@@ -85,15 +82,14 @@ impl UpgradeSignalMetricsActor {
         cancellation: CancellationToken,
     ) -> Self {
         let reader = config.reader(l1_provider);
-        let monitor =
-            UpgradeSignalMonitor::new(UpgradeSignalMetricLayer::Consensus, &config.upgrade_ids);
+        let monitor = UpgradeSignalMonitor::new(UpgradeSignalMetricLayer::Consensus);
 
-        Self { reader, upgrade_ids: config.upgrade_ids, monitor, cancellation }
+        Self { reader, monitor, cancellation }
     }
 
     /// Polls L1 upgrade signal state and records metrics without mutating local config.
     pub async fn poll_l1_signal(&mut self) {
-        let updated_signals = self.monitor.poll(&self.reader, &self.upgrade_ids).await;
+        let updated_signals = self.monitor.poll(&self.reader).await;
         if updated_signals > 0 {
             info!(
                 target: "upgrade_signal",

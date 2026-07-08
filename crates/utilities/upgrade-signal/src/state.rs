@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::U256;
 use base_common_genesis::BaseUpgrade;
 
 use crate::{AlloyUpgradeSignalReader, UpgradeSignalMetricLayer, UpgradeSignalMetrics};
@@ -39,12 +39,10 @@ impl UpgradeSignal {
 pub struct UpgradeSignalSchedule {
     /// Signals read from L1.
     pub signals: Vec<UpgradeSignal>,
-    /// Cumulative contract schedule ID at the read block, zero when unknown.
-    pub schedule_id: B256,
     /// L1 block number the schedule was read at, `None` for locally constructed schedules.
     ///
     /// This is carried on the schedule rather than derived from its signals so an empty
-    /// schedule (no configured upgrade registered in the contract) still pins the freshness
+    /// schedule (no known upgrade registered in the contract) still pins the freshness
     /// guard when it replaces the runtime registry.
     pub l1_block_number: Option<u64>,
 }
@@ -52,13 +50,7 @@ pub struct UpgradeSignalSchedule {
 impl UpgradeSignalSchedule {
     /// Creates a new upgrade signal schedule.
     pub const fn new(signals: Vec<UpgradeSignal>) -> Self {
-        Self { signals, schedule_id: B256::ZERO, l1_block_number: None }
-    }
-
-    /// Sets the cumulative contract schedule ID observed with this schedule.
-    pub const fn with_schedule_id(mut self, schedule_id: B256) -> Self {
-        self.schedule_id = schedule_id;
-        self
+        Self { signals, l1_block_number: None }
     }
 
     /// Sets the L1 block number the schedule was read at.
@@ -87,11 +79,6 @@ struct UpgradeSignalState {
 }
 
 impl UpgradeSignalState {
-    /// Creates an empty upgrade signal state tracker.
-    const fn new() -> Self {
-        Self { signal: None }
-    }
-
     /// Applies a newly read live signal.
     fn update_signal(&mut self, signal: UpgradeSignal) -> UpgradeSignalStateUpdate {
         let update = match self.signal.as_ref() {
@@ -117,27 +104,19 @@ pub struct UpgradeSignalMonitor {
 }
 
 impl UpgradeSignalMonitor {
-    /// Creates a monitor for the provided upgrade IDs.
-    pub fn new(metrics_layer: UpgradeSignalMetricLayer, upgrade_ids: &[BaseUpgrade]) -> Self {
+    /// Creates a live upgrade signal monitor.
+    pub fn new(metrics_layer: UpgradeSignalMetricLayer) -> Self {
         UpgradeSignalMetrics::init();
-        let mut states = BTreeMap::new();
-        for upgrade_id in upgrade_ids {
-            states.insert(*upgrade_id, UpgradeSignalState::new());
-        }
-        Self { metrics_layer, states }
+        Self { metrics_layer, states: BTreeMap::new() }
     }
 
     /// Tolerantly polls the reader, records live metrics, and returns the number of changed signals.
     ///
     /// This is the single live-poll routine shared by the consensus actor and the execution
-    /// metrics extension; per-upgrade read failures are recorded but do not abort the poll.
-    pub async fn poll(
-        &mut self,
-        reader: &AlloyUpgradeSignalReader,
-        upgrade_ids: &[BaseUpgrade],
-    ) -> usize {
+    /// metrics extension; read failures are recorded but do not abort the poll.
+    pub async fn poll(&mut self, reader: &AlloyUpgradeSignalReader) -> usize {
         let metrics_layers = [self.metrics_layer];
-        let schedule = reader.read_schedule_tolerant(upgrade_ids, &metrics_layers).await;
+        let schedule = reader.read_schedule_tolerant(&metrics_layers).await;
         self.update_schedule(schedule)
             .iter()
             .filter(|update| matches!(update, UpgradeSignalStateUpdate::Changed))
@@ -193,7 +172,7 @@ mod tests {
 
     #[test]
     fn state_initializes_then_tracks_unchanged_signal() {
-        let mut state = UpgradeSignalState::new();
+        let mut state = UpgradeSignalState::default();
 
         assert_eq!(state.update_signal(signal(10)), UpgradeSignalStateUpdate::Initialized);
         assert_eq!(state.update_signal(signal(10)), UpgradeSignalStateUpdate::Unchanged);
@@ -201,7 +180,7 @@ mod tests {
 
     #[test]
     fn state_detects_contract_value_changes() {
-        let mut state = UpgradeSignalState::new();
+        let mut state = UpgradeSignalState::default();
 
         state.update_signal(signal(10));
 
@@ -210,7 +189,7 @@ mod tests {
 
     #[test]
     fn l1_block_update_does_not_count_as_contract_value_change() {
-        let mut state = UpgradeSignalState::new();
+        let mut state = UpgradeSignalState::default();
         let mut updated_signal = signal(10);
 
         state.update_signal(signal(10));

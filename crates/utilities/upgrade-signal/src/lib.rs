@@ -10,8 +10,8 @@
 mod config;
 pub use config::{
     UpgradeSignalArgs, UpgradeSignalBlockTag, UpgradeSignalConfig, UpgradeSignalConfigError,
-    UpgradeSignalDefaults, UpgradeSignalL1RpcArgs, UpgradeSignalMode, UpgradeSignalStartupConfig,
-    UpgradeSignalStartupMode,
+    UpgradeSignalDefaults, UpgradeSignalL1RpcArgs, UpgradeSignalMode, UpgradeSignalSinks,
+    UpgradeSignalStartupConfig, UpgradeSignalStartupMode,
 };
 
 mod contract;

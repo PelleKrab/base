@@ -2,8 +2,11 @@
 
 Shared utilities for reading network upgrade activation signals from L1.
 
-The crate reads an L1 contract interface and decodes the announced activation timestamp and minimum
-node protocol version for each configured upgrade ID. Metrics are recorded for both startup reads
+The crate reads the full upgrade schedule from an L1 contract with one `getSchedule` call pinned
+to a single L1 block (finalized by default). Every registered upgrade whose canonical contract ID
+is known to this binary is decoded into a signal carrying its activation timestamp and minimum
+node protocol version; entries with unknown names are skipped, and duplicate registrations of the
+same upgrade are rejected as malformed contract data. Metrics are recorded for both startup reads
 and live signal changes.
 
 Three graduated rollout modes are supported:
@@ -28,14 +31,24 @@ The node advertises its supported level with
 
 ## Upgrade Timestamps
 
-Each upgrade ID also has an activation timestamp in the contract, exposed as `uint256` and reduced
-to `u64` in the node after decode.
+Each registered upgrade carries an activation timestamp in the contract schedule, exposed as
+`uint64`.
 
 The timestamp semantics are:
 
 - `0` means "no activation is currently scheduled"
 - any positive value is an L2 activation timestamp for that upgrade
-- values larger than `u64::MAX` are rejected as malformed contract data
 
 The crate validates timestamps and protocol versions together. A positive timestamp without a
 minimum protocol version is rejected.
+
+## Schedule Validation
+
+Before a schedule mutates a node's fork configuration it is validated against the target's
+baseline activations: a signal may not move or clear an upgrade whose effective activation has
+already passed, and execution-ladder activations must stay in fork-ladder order. Timestamps that
+are already in the past are accepted when they do not conflict with activated history — the
+contract is the source of truth, and restarting or freshly syncing nodes must be able to learn
+activations that passed while they were offline. Runtime registry replaces are additionally
+pinned to their L1 read block, so an overlapping refresh can never regress to older contract
+state.

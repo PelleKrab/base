@@ -3,7 +3,9 @@
 use core::time::Duration;
 
 mod args;
-pub use args::{UpgradeSignalArgs, UpgradeSignalL1RpcArgs, UpgradeSignalStartupConfig};
+pub use args::{
+    UpgradeSignalArgs, UpgradeSignalL1RpcArgs, UpgradeSignalSinks, UpgradeSignalStartupConfig,
+};
 
 mod error;
 pub use error::UpgradeSignalConfigError;

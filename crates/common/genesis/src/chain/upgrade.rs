@@ -211,7 +211,14 @@ impl BaseUpgrade {
         }
     }
 
-    /// Alias table mapping normalized fork names to contract-backed upgrades.
+    /// Fork-name table mapping normalized fork names to contract-backed upgrades.
+    ///
+    /// This mirrors the fork names the static config and the reth hardfork schedule use in
+    /// practice: the canonical Base upgrade names, legacy Base-specific config aliases, plus the
+    /// Ethereum execution hardfork each upgrade carries (`shanghaiTime`/`canyonTime`,
+    /// `cancunTime`/`ecotoneTime`, `pragueTime`/`isthmusTime`, `osaka`/`azul`). It is deliberately
+    /// not used for contract schedule entries, which must use the canonical
+    /// [`contract_id`](Self::contract_id).
     const CONTRACT_FORK_ALIASES: &'static [(&'static str, Self)] = &[
         ("regolith", Self::Regolith),
         ("shanghai", Self::Canyon),
@@ -238,8 +245,8 @@ impl BaseUpgrade {
         ("v3", Self::Cobalt),
     ];
 
-    /// Returns the contract-backed upgrade represented by an execution, Base, or contract alias
-    /// name. Returns `None` for unknown names and for non-contract-backed upgrades (Bedrock).
+    /// Returns the contract-backed upgrade represented by an execution, Base, or legacy fork name.
+    /// Returns `None` for unknown names and for non-contract-backed upgrades (Bedrock).
     ///
     /// Matching is allocation-free because this runs on the execution fork-check hot path.
     pub fn from_contract_fork_name(name: &str) -> Option<Self> {
@@ -247,6 +254,15 @@ impl BaseUpgrade {
             .iter()
             .find(|(alias, _)| Self::fork_name_matches(name, alias))
             .map(|(_, upgrade)| *upgrade)
+    }
+
+    /// Returns the contract-backed upgrade registered under the exact canonical contract ID.
+    ///
+    /// Contract schedule entries are matched strictly against [`contract_id`](Self::contract_id)
+    /// — no execution-hardfork or legacy aliases — so one registered name can only ever resolve
+    /// to one upgrade.
+    pub fn from_contract_id(name: &str) -> Option<Self> {
+        Self::CONTRACT_VARIANTS.into_iter().find(|upgrade| upgrade.contract_id() == name)
     }
 
     /// Compares a fork name against a normalized (lowercase, separator-free) alias, ignoring
@@ -264,15 +280,6 @@ impl BaseUpgrade {
                 _ => return false,
             }
         }
-    }
-
-    /// Normalizes a contract upgrade ID for matching (lowercase, stripping whitespace, `_`, `-`).
-    pub fn normalized_hardfork_id(upgrade_id: &str) -> String {
-        upgrade_id
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace() && !matches!(b, b'_' | b'-'))
-            .map(|b| b.to_ascii_lowercase() as char)
-            .collect()
     }
 }
 
@@ -373,11 +380,11 @@ impl UpgradeActivationOverrides {
 
 /// Runtime upgrade state tracked for one chain.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
-struct ChainRuntimeUpgrades {
+pub struct ChainRuntimeUpgrades {
     /// Runtime activation overrides.
-    overrides: UpgradeActivationOverrides,
+    pub overrides: UpgradeActivationOverrides,
     /// L1 block number of the last schedule replace, `None` when only per-item writes occurred.
-    applied_l1_block: Option<u64>,
+    pub applied_l1_block: Option<u64>,
 }
 
 /// A rejected runtime upgrade registry replace that was pinned to an older L1 block than the
@@ -455,15 +462,6 @@ impl RuntimeUpgradeRegistry {
     /// Returns the L1 block number of the last schedule replace for a chain.
     pub fn last_applied_l1_block(chain_id: u64) -> Option<u64> {
         Self::read_registry().get(&chain_id).and_then(|state| state.applied_l1_block)
-    }
-
-    /// Replaces all runtime activation overrides for a chain unconditionally.
-    ///
-    /// This bypasses the L1 block freshness guard and resets the applied-block marker; schedule
-    /// application should use [`try_replace_overrides`](Self::try_replace_overrides) instead.
-    pub fn replace_overrides(chain_id: u64, overrides: UpgradeActivationOverrides) {
-        Self::write_registry()
-            .insert(chain_id, ChainRuntimeUpgrades { overrides, applied_l1_block: None });
     }
 
     /// Replaces all runtime activation overrides for a chain if the write is not stale.

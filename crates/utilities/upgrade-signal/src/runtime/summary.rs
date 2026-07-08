@@ -37,8 +37,8 @@ pub struct UpgradeSignalApplySummary {
     pub chain_id: u64,
     /// L1 block number used for the contract read.
     pub l1_block_number: Option<u64>,
-    /// Number of configured upgrade signals read from L1.
-    pub configured_upgrades: usize,
+    /// Number of registered upgrade signals read from L1.
+    pub registered_upgrades: usize,
     /// Number of upgrade timestamps applied.
     pub applied_upgrades: usize,
     /// Number of upgrade timestamps cleared.
@@ -57,7 +57,7 @@ impl UpgradeSignalApplySummary {
             l1_block_number: schedule
                 .l1_block_number
                 .or_else(|| schedule.signals.iter().map(|signal| signal.l1_block_number).max()),
-            configured_upgrades: schedule.signals.len(),
+            registered_upgrades: schedule.signals.len(),
             applied_upgrades: 0,
             cleared_upgrades: 0,
             ignored_upgrades: 0,
@@ -101,7 +101,7 @@ impl UpgradeSignalApplySummary {
             applied_upgrades = self.applied_upgrades,
             cleared_upgrades = self.cleared_upgrades,
             ignored_upgrades = self.ignored_upgrades,
-            configured_upgrades = self.configured_upgrades,
+            registered_upgrades = self.registered_upgrades,
             "applied upgrade signal schedule"
         );
     }

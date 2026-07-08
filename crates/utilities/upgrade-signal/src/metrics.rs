@@ -81,24 +81,6 @@ impl UpgradeSignalMetrics {
         Self::last_l1_read_block(layer, upgrade_id).set(signal.l1_block_number as f64);
     }
 
-    /// Records a failed L1 read for one upgrade ID.
-    pub fn record_l1_read_error(layer: UpgradeSignalMetricLayer, upgrade_id: BaseUpgrade) {
-        Self::init();
-        Self::l1_read_errors_total(layer.label(), upgrade_id.contract_id().to_string())
-            .increment(1);
-    }
-
-    /// Records a failed L1 read for one upgrade ID across all enabled layers.
-    pub fn record_l1_read_error_for_layers(
-        layers: &[UpgradeSignalMetricLayer],
-        upgrade_id: BaseUpgrade,
-    ) {
-        Self::init();
-        for layer in layers {
-            Self::record_l1_read_error(*layer, upgrade_id);
-        }
-    }
-
     /// Records failed L1 reads for all configured upgrade IDs.
     pub fn record_l1_read_errors(layer: UpgradeSignalMetricLayer, upgrade_ids: &[BaseUpgrade]) {
         Self::init();

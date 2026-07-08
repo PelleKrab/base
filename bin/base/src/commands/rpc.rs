@@ -8,7 +8,9 @@ use base_consensus_cli::{
 };
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_cli::{ExecutionNodeArgs, chainspec::chain_value_parser};
-use base_upgrade_signal::{UpgradeSignalRuntimeValidation, UpgradeSignalStartupMode};
+use base_upgrade_signal::{
+    UpgradeSignalRuntimeValidation, UpgradeSignalSinks, UpgradeSignalStartupMode,
+};
 use clap::Args;
 use reth_cli_runner::CliRunner;
 use tokio_util::sync::CancellationToken;
@@ -72,28 +74,24 @@ impl RpcCommand {
                 UpgradeSignalRuntimeValidation::with_activation_admin_address(
                     execution_chain.activation_admin_address,
                 );
-            // Startup validates against the pre-apply rollup config so the contract schedule
-            // cannot silently rewrite statically configured fork history.
-            let startup_baseline = rollup_config.upgrades.contract_activations();
-            execution
+            // Startup validates against the pre-apply rollup config; the returned validation
+            // carries the post-apply baseline for runtime refreshes.
+            let upgrade_signal_runtime_validation = execution
                 .standard
                 .rollup_args
                 .upgrade_signal
                 .apply_startup_to_sinks(
                     &execution.standard.rollup_args.upgrade_signal_l1_rpc,
                     "integrated startup",
-                    upgrade_signal_runtime_validation
-                        .clone()
-                        .with_baseline_activations(startup_baseline),
-                    execution_chain.chain().id(),
-                    Arc::make_mut(&mut execution_chain),
-                    &mut rollup_config,
+                    upgrade_signal_runtime_validation,
+                    UpgradeSignalSinks {
+                        chain_id: execution_chain.chain().id(),
+                        execution: Arc::make_mut(&mut execution_chain),
+                        consensus: &mut rollup_config,
+                    },
+                    |rollup_config| rollup_config.upgrades.contract_activations(),
                 )
                 .await?;
-            // Runtime refreshes validate against the post-apply schedule: startup-applied
-            // contract activations are effective history a later refresh must not rewrite.
-            let upgrade_signal_runtime_validation = upgrade_signal_runtime_validation
-                .with_baseline_activations(rollup_config.upgrades.contract_activations());
 
             if metrics_enabled {
                 CliMetrics::init_rollup_config(&rollup_config);
@@ -218,8 +216,6 @@ mod tests {
             "rpc",
             "--upgrade-signal.contract",
             "0x0000000000000000000000000000000000000001",
-            "--upgrade-signal.upgrade-id",
-            "azul",
         ]));
 
         let BaseCommand::Rpc(rpc) = cli.command else {
@@ -235,7 +231,6 @@ mod tests {
                 .map(|address| address.to_string()),
             Some("0x0000000000000000000000000000000000000001".to_string())
         );
-        assert_eq!(rpc.execution.standard.rollup_args.upgrade_signal.upgrade_ids, ["azul"]);
     }
 
     #[test]
