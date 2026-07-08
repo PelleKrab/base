@@ -21,8 +21,9 @@ Three graduated rollout modes are supported:
 ## Protocol Versions
 
 The contract announces one global `minimumProtocolVersion` for the whole schedule as a
-packed-semver `uint256` ([`ProtocolVersion`](src/version.rs), OP-stack `v0` byte layout). The
-node advertises its own supported version with
+packed-semver `uint256` (OP-stack `v0` byte layout), decoded once at the contract boundary into
+the typed [`ProtocolVersion`](src/version.rs) used everywhere downstream. The node advertises its
+own supported version with
 [`UpgradeSignalDefaults::NODE_PROTOCOL_VERSION`](src/config/mod.rs), currently `1.1.0`.
 
 A schedule is supported when its minimum protocol version is less than or equal to the node's

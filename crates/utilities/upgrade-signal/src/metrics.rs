@@ -1,6 +1,5 @@
 //! Metrics for upgrade signal schedule reads.
 
-use alloy_primitives::U256;
 use base_common_genesis::BaseUpgrade;
 
 use crate::{ProtocolVersion, UpgradeSignal, UpgradeSignalSchedule};
@@ -58,7 +57,7 @@ impl UpgradeSignalMetrics {
     }
 
     /// Records the schedule-level minimum node protocol version announced on L1.
-    pub fn record_min_protocol_version(layer: UpgradeSignalMetricLayer, version: U256) {
+    pub fn record_min_protocol_version(layer: UpgradeSignalMetricLayer, version: ProtocolVersion) {
         Self::init();
         Self::minimum_protocol_version(layer.label()).set(Self::protocol_version_to_f64(version));
     }
@@ -112,10 +111,9 @@ impl UpgradeSignalMetrics {
             .increment(1);
     }
 
-    /// Converts a packed-semver protocol version to a compact, order-preserving gauge value:
+    /// Converts a protocol version to a compact, order-preserving gauge value:
     /// `major * 1e6 + minor * 1e3 + patch`.
-    pub fn protocol_version_to_f64(protocol_version: U256) -> f64 {
-        let version = ProtocolVersion::decode(protocol_version);
+    pub fn protocol_version_to_f64(version: ProtocolVersion) -> f64 {
         f64::from(version.major) * 1e6 + f64::from(version.minor) * 1e3 + f64::from(version.patch)
     }
 }
@@ -126,8 +124,8 @@ mod tests {
 
     #[test]
     fn converts_protocol_version_to_metric_value() {
-        let encoded = ProtocolVersion::new(1, 1, 0).encode();
+        let version = ProtocolVersion::new(1, 1, 0);
 
-        assert_eq!(UpgradeSignalMetrics::protocol_version_to_f64(encoded), 1_001_000.0);
+        assert_eq!(UpgradeSignalMetrics::protocol_version_to_f64(version), 1_001_000.0);
     }
 }

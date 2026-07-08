@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::{ProtocolVersion, UpgradeSignalSchedule};
+use crate::UpgradeSignalSchedule;
 
 /// Runtime action taken for one upgrade signal.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,8 +57,7 @@ impl UpgradeSignalApplySummary {
             l1_block_number: schedule
                 .l1_block_number
                 .or_else(|| schedule.signals.iter().map(|signal| signal.l1_block_number).max()),
-            minimum_protocol_version: ProtocolVersion::decode(schedule.min_protocol_version)
-                .to_string(),
+            minimum_protocol_version: schedule.min_protocol_version.to_string(),
             registered_upgrades: schedule.signals.len(),
             applied_upgrades: 0,
             cleared_upgrades: 0,

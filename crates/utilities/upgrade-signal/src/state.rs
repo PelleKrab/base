@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use alloy_primitives::U256;
 use base_common_genesis::BaseUpgrade;
 
-use crate::{AlloyUpgradeSignalReader, UpgradeSignalMetricLayer, UpgradeSignalMetrics};
+use crate::{
+    AlloyUpgradeSignalReader, ProtocolVersion, UpgradeSignalMetricLayer, UpgradeSignalMetrics,
+};
 
 /// L1 upgrade signal values for one contract-backed upgrade.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -38,10 +39,10 @@ pub struct UpgradeSignalSchedule {
     pub signals: Vec<UpgradeSignal>,
     /// Minimum node protocol version announced on L1 for the whole schedule.
     ///
-    /// The contract exposes one global packed-semver minimum
-    /// ([`ProtocolVersion`](crate::ProtocolVersion) encoding) instead of per-upgrade versions;
-    /// `0` means the contract declares no minimum.
-    pub min_protocol_version: U256,
+    /// The contract exposes one global minimum for the schedule instead of per-upgrade versions,
+    /// decoded from its packed-semver `uint256` at the contract boundary; the zero version means
+    /// the contract declares no minimum.
+    pub min_protocol_version: ProtocolVersion,
     /// L1 block number the schedule was read at, `None` for locally constructed schedules.
     ///
     /// This is carried on the schedule rather than derived from its signals so an empty
@@ -53,11 +54,14 @@ pub struct UpgradeSignalSchedule {
 impl UpgradeSignalSchedule {
     /// Creates a new upgrade signal schedule.
     pub const fn new(signals: Vec<UpgradeSignal>) -> Self {
-        Self { signals, min_protocol_version: U256::ZERO, l1_block_number: None }
+        Self { signals, min_protocol_version: ProtocolVersion::new(0, 0, 0), l1_block_number: None }
     }
 
     /// Sets the minimum node protocol version announced on L1.
-    pub const fn with_min_protocol_version(mut self, min_protocol_version: U256) -> Self {
+    pub const fn with_min_protocol_version(
+        mut self,
+        min_protocol_version: ProtocolVersion,
+    ) -> Self {
         self.min_protocol_version = min_protocol_version;
         self
     }

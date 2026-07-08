@@ -1,4 +1,4 @@
-use alloy_primitives::{Address, U256};
+use alloy_primitives::Address;
 use alloy_provider::RootProvider;
 use alloy_rpc_types_eth::BlockNumberOrTag;
 use base_common_genesis::UpgradeActivationSink;
@@ -24,18 +24,18 @@ pub struct UpgradeSignalConfig {
     pub mode: UpgradeSignalMode,
     /// L1 block tag used to read the contract.
     pub l1_block_tag: BlockNumberOrTag,
-    /// Node protocol version supported by this binary, in the packed-semver contract encoding.
-    pub node_protocol_version: U256,
+    /// Node protocol version supported by this binary.
+    pub node_protocol_version: ProtocolVersion,
 }
 
 impl UpgradeSignalConfig {
     /// Creates a new schedule read configuration.
-    pub fn new(contract_address: Address) -> Self {
+    pub const fn new(contract_address: Address) -> Self {
         Self {
             contract_address,
             mode: UpgradeSignalMode::MetricsOnly,
             l1_block_tag: BlockNumberOrTag::Finalized,
-            node_protocol_version: UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode(),
+            node_protocol_version: UpgradeSignalDefaults::NODE_PROTOCOL_VERSION,
         }
     }
 
@@ -68,8 +68,8 @@ impl UpgradeSignalConfig {
         }
 
         Err(UpgradeSignalError::unsupported_protocol_version(
-            ProtocolVersion::decode(schedule.min_protocol_version),
-            ProtocolVersion::decode(self.node_protocol_version),
+            schedule.min_protocol_version,
+            self.node_protocol_version,
         ))
     }
 
@@ -133,8 +133,8 @@ impl UpgradeSignalConfig {
         info!(
             target: "upgrade_signal",
             context = log_context,
-            minimum_protocol_version = %ProtocolVersion::decode(schedule.min_protocol_version),
-            node_protocol_version = %ProtocolVersion::decode(self.node_protocol_version),
+            minimum_protocol_version = %schedule.min_protocol_version,
+            node_protocol_version = %self.node_protocol_version,
             l1_block_number = ?schedule.l1_block_number,
             registered_upgrades = schedule.signals.len(),
             "read dynamic upgrade signal schedule"
@@ -158,7 +158,7 @@ impl UpgradeSignalConfig {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{U256, address};
+    use alloy_primitives::address;
     use alloy_rpc_types_eth::BlockNumberOrTag;
     use base_common_genesis::BaseUpgrade;
 
@@ -169,7 +169,10 @@ mod tests {
         UpgradeSignalConfig::new(address!("0000000000000000000000000000000000000001"))
     }
 
-    fn schedule(activation_timestamp: u64, min_protocol_version: U256) -> UpgradeSignalSchedule {
+    fn schedule(
+        activation_timestamp: u64,
+        min_protocol_version: ProtocolVersion,
+    ) -> UpgradeSignalSchedule {
         UpgradeSignalSchedule::new(vec![UpgradeSignal {
             upgrade_id: BaseUpgrade::Azul,
             activation_timestamp,
@@ -184,11 +187,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_packed_node_protocol_version() {
-        assert_eq!(
-            config().node_protocol_version,
-            UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode()
-        );
+    fn defaults_to_node_protocol_version() {
+        assert_eq!(config().node_protocol_version, UpgradeSignalDefaults::NODE_PROTOCOL_VERSION);
     }
 
     #[test]
@@ -204,13 +204,15 @@ mod tests {
 
     #[test]
     fn accepts_schedule_without_declared_minimum() {
-        assert!(config().validate_schedule_protocol_version(&schedule(42, U256::ZERO)).is_ok());
+        let no_minimum = ProtocolVersion::new(0, 0, 0);
+
+        assert!(config().validate_schedule_protocol_version(&schedule(42, no_minimum)).is_ok());
     }
 
     #[test]
     fn rejects_schedule_above_node_protocol_version() {
         let config = config();
-        let minimum = ProtocolVersion::new(2, 0, 0).encode();
+        let minimum = ProtocolVersion::new(2, 0, 0);
 
         assert!(matches!(
             config.validate_schedule_protocol_version(&schedule(42, minimum)).unwrap_err(),
@@ -223,7 +225,7 @@ mod tests {
         // A schedule without any positive activation only clears or leaves upgrades untouched,
         // so an unsupported minimum must not brick it.
         let config = config();
-        let minimum = ProtocolVersion::new(2, 0, 0).encode();
+        let minimum = ProtocolVersion::new(2, 0, 0);
 
         assert!(config.validate_schedule_protocol_version(&schedule(0, minimum)).is_ok());
     }

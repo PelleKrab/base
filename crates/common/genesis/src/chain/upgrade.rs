@@ -268,31 +268,18 @@ impl BaseUpgrade {
     /// lock-step with governance registration order.
     pub const REGISTRY_VARIANTS: [Self; 3] = [Self::Azul, Self::Beryl, Self::Cobalt];
 
-    /// Returns the contract registration ID this upgrade is registered under in the numeric L1
-    /// upgrade-signal registry, or `None` for upgrades that predate the registry.
-    ///
-    /// Must stay the exact inverse of
-    /// [`from_contract_registration_id`](Self::from_contract_registration_id).
-    pub const fn contract_registration_id(self) -> Option<u64> {
-        match self {
-            Self::Azul => Some(0),
-            Self::Beryl => Some(1),
-            Self::Cobalt => Some(2),
-            _ => None,
-        }
-    }
-
     /// Returns the upgrade registered under a numeric contract registration ID.
     ///
-    /// Returns `None` for IDs this binary does not know, which callers must treat as a
-    /// newer-than-this-binary registration rather than an error: the registry is append-only, so
-    /// unknown IDs can only appear after every known one.
+    /// Registration IDs are indices into [`REGISTRY_VARIANTS`](Self::REGISTRY_VARIANTS), so the
+    /// mapping cannot drift from that table. Returns `None` for IDs this binary does not know,
+    /// which callers must treat as a newer-than-this-binary registration rather than an error:
+    /// the registry is append-only, so unknown IDs can only appear after every known one.
     pub const fn from_contract_registration_id(id: u64) -> Option<Self> {
-        match id {
-            0 => Some(Self::Azul),
-            1 => Some(Self::Beryl),
-            2 => Some(Self::Cobalt),
-            _ => None,
+        let index = id as usize;
+        if index < Self::REGISTRY_VARIANTS.len() {
+            Some(Self::REGISTRY_VARIANTS[index])
+        } else {
+            None
         }
     }
 
@@ -939,16 +926,13 @@ mod runtime_tests {
     use super::*;
 
     #[test]
-    fn registration_ids_round_trip_and_match_registry_variants() {
+    fn registration_ids_index_registry_variants() {
         for (index, upgrade) in BaseUpgrade::REGISTRY_VARIANTS.into_iter().enumerate() {
-            let id = index as u64;
-            assert_eq!(upgrade.contract_registration_id(), Some(id));
-            assert_eq!(BaseUpgrade::from_contract_registration_id(id), Some(upgrade));
+            assert_eq!(BaseUpgrade::from_contract_registration_id(index as u64), Some(upgrade));
         }
 
         let unknown = BaseUpgrade::REGISTRY_VARIANTS.len() as u64;
         assert_eq!(BaseUpgrade::from_contract_registration_id(unknown), None);
-        assert_eq!(BaseUpgrade::Regolith.contract_registration_id(), None);
     }
 
     #[test]

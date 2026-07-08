@@ -46,9 +46,9 @@ impl ProtocolVersion {
 
     /// Unpacks the `major.minor.patch` core from a contract-encoded `uint256`.
     ///
-    /// Version-type, build, and pre-release bits are ignored, so this is lossy for values that
-    /// carry them; it is intended for logging and metrics, not for support comparisons, which
-    /// must compare the packed values.
+    /// The version-type, build, and pre-release bits are ignored — Base upgrade signals keep
+    /// them zero — so contract values decode once at the read boundary and everything downstream
+    /// (support comparisons, logs, metrics) works on the typed semver core.
     pub fn decode(encoded: U256) -> Self {
         let field = |shift: usize| ((encoded >> shift) & U256::from(u32::MAX)).to::<u32>();
         Self {

@@ -40,7 +40,7 @@ impl UpgradeSignalArgs {
             contract_address,
             mode: self.mode,
             l1_block_tag: self.l1_block_tag.block_number_or_tag(),
-            node_protocol_version: UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode(),
+            node_protocol_version: UpgradeSignalDefaults::NODE_PROTOCOL_VERSION,
         })
     }
 
@@ -218,10 +218,7 @@ mod tests {
 
         assert_eq!(config.contract_address, contract);
         assert_eq!(config.mode, UpgradeSignalMode::StartupApply);
-        assert_eq!(
-            config.node_protocol_version,
-            UpgradeSignalDefaults::NODE_PROTOCOL_VERSION.encode()
-        );
+        assert_eq!(config.node_protocol_version, UpgradeSignalDefaults::NODE_PROTOCOL_VERSION);
     }
 
     #[test]

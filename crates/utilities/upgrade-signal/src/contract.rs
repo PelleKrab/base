@@ -11,8 +11,8 @@ use tokio::{time::sleep, try_join};
 use tracing::warn;
 
 use crate::{
-    UpgradeSignal, UpgradeSignalError, UpgradeSignalMetricLayer, UpgradeSignalMetrics,
-    UpgradeSignalSchedule,
+    ProtocolVersion, UpgradeSignal, UpgradeSignalError, UpgradeSignalMetricLayer,
+    UpgradeSignalMetrics, UpgradeSignalSchedule,
 };
 
 sol! {
@@ -151,7 +151,7 @@ impl AlloyUpgradeSignalReader {
 
         let signals = Self::signals_from_schedule(&timestamps, l1_block_number);
         Ok(UpgradeSignalSchedule::new(signals)
-            .with_min_protocol_version(min_protocol_version)
+            .with_min_protocol_version(ProtocolVersion::decode(min_protocol_version))
             .with_l1_block_number(l1_block_number))
     }
 
