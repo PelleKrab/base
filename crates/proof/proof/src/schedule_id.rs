@@ -9,13 +9,17 @@ impl ScheduleId {
     /// Derive the schedule ID from upgrade timestamps in canonical field order.
     ///
     /// This mirrors the onchain `ProtocolVersions.scheduleId()` hash chain:
-    /// `link[i + 1] = keccak256(abi.encode(link[i], i, timestamp_i))`.
+    /// `link[i + 1] = keccak256(abi.encode(link[i], i, timestamp_i))` over *scheduled*
+    /// upgrades only. Unscheduled entries (`None`, 0 onchain) contribute no link, so the
+    /// commitment depends solely on the `(index, timestamp)` pairs of scheduled upgrades.
+    /// This lets new hardforks be registered onchain (unscheduled) before this list knows
+    /// they exist without shifting the schedule ID.
     pub fn from_upgrades(upgrades: &UpgradeConfig) -> B256 {
         let mut schedule_id = B256::ZERO;
         for (index, (_, timestamp)) in upgrades.iter().enumerate() {
-            // unwrap_or_default() maps None (unscheduled) to 0, matching the onchain
-            // ProtocolVersions.scheduleId() which uses 0 for unscheduled entries.
-            schedule_id = Self::next_link(schedule_id, index as u64, timestamp.unwrap_or_default());
+            if let Some(timestamp) = timestamp {
+                schedule_id = Self::next_link(schedule_id, index as u64, timestamp);
+            }
         }
 
         schedule_id
@@ -42,13 +46,11 @@ mod tests {
         // Pin the hash against encoding/order drift; MUST equal the onchain
         // `ProtocolVersions.scheduleId()` for the same schedule.
 
-        // All unscheduled: still 13 links of `(index, 0)`, a fixed non-zero hash.
-        assert_eq!(
-            ScheduleId::from_upgrades(&UpgradeConfig::default()),
-            b256!("c61ddfdfe1ff9422919909549df660a43d53127a318e01274a0448443e54146d")
-        );
+        // All unscheduled: no entry contributes a link, so the ID stays the bytes32(0) seed.
+        assert_eq!(ScheduleId::from_upgrades(&UpgradeConfig::default()), B256::ZERO);
 
-        // A representative partial schedule.
+        // A representative partial schedule: only the scheduled entries (regolith at index 0,
+        // canyon at index 1, azul at index 10) contribute links.
         let upgrades = UpgradeConfig {
             regolith_time: Some(10),
             canyon_time: Some(20),
@@ -57,8 +59,27 @@ mod tests {
         };
         assert_eq!(
             ScheduleId::from_upgrades(&upgrades),
-            b256!("8701f0422d18caf7dbd5d2d00321a16c44e9dfa706dd4b0b4ea3c66fbe776f42")
+            b256!("a24ace1024856cce0f999daface9269cbe7c1a8d1069a0e75196635146ee2058")
         );
+    }
+
+    #[test]
+    fn schedule_id_skips_unscheduled_entries() {
+        // The commitment is exactly the chain over scheduled (index, timestamp) pairs; the
+        // unscheduled entries in between (indices 2..=9, 11, 12) contribute nothing.
+        let upgrades = UpgradeConfig {
+            regolith_time: Some(10),
+            canyon_time: Some(20),
+            base: BaseUpgradeConfig { azul: Some(30), beryl: None, cobalt: None },
+            ..Default::default()
+        };
+
+        let mut expected = B256::ZERO;
+        expected = ScheduleId::next_link(expected, 0, 10);
+        expected = ScheduleId::next_link(expected, 1, 20);
+        expected = ScheduleId::next_link(expected, 10, 30);
+
+        assert_eq!(ScheduleId::from_upgrades(&upgrades), expected);
     }
 
     #[test]
@@ -75,7 +96,12 @@ mod tests {
             base: BaseUpgradeConfig { azul: Some(3), beryl: None, cobalt: None },
             ..Default::default()
         };
+        // Moving a timestamp between entries changes the ID even when the timestamp values
+        // are identical, because each link commits to the entry's index.
+        let c = UpgradeConfig { canyon_time: Some(1), ..Default::default() };
+        let d = UpgradeConfig { regolith_time: Some(1), ..Default::default() };
 
         assert_ne!(ScheduleId::from_upgrades(&a), ScheduleId::from_upgrades(&b));
+        assert_ne!(ScheduleId::from_upgrades(&c), ScheduleId::from_upgrades(&d));
     }
 }
