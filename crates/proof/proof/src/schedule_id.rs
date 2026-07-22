@@ -10,14 +10,18 @@ impl ScheduleId {
     ///
     /// This mirrors the onchain `ProtocolVersions.scheduleId()` hash chain:
     /// `link[i + 1] = keccak256(abi.encode(link[i], i, timestamp_i))` over *scheduled*
-    /// upgrades only. Unscheduled entries (`None`, 0 onchain) contribute no link, so the
-    /// commitment depends solely on the `(index, timestamp)` pairs of scheduled upgrades.
-    /// This lets new hardforks be registered onchain (unscheduled) before this list knows
-    /// they exist without shifting the schedule ID.
+    /// upgrades only. Unscheduled entries contribute no link, so the commitment depends
+    /// solely on the `(index, timestamp)` pairs of scheduled upgrades. This lets new
+    /// hardforks be registered onchain (unscheduled) before this list knows they exist
+    /// without shifting the schedule ID.
+    ///
+    /// Both `None` and `Some(0)` are unscheduled: timestamp 0 is the onchain sentinel for
+    /// "not scheduled", and genesis-active forks (e.g. regolith on mainnet) carry
+    /// `Some(0)` in chain configs while the contract necessarily stores 0 for them.
     pub fn from_upgrades(upgrades: &UpgradeConfig) -> B256 {
         let mut schedule_id = B256::ZERO;
         for (index, (_, timestamp)) in upgrades.iter().enumerate() {
-            if let Some(timestamp) = timestamp {
+            if let Some(timestamp) = timestamp.filter(|&timestamp| timestamp != 0) {
                 schedule_id = Self::next_link(schedule_id, index as u64, timestamp);
             }
         }
@@ -80,6 +84,18 @@ mod tests {
         expected = ScheduleId::next_link(expected, 10, 30);
 
         assert_eq!(ScheduleId::from_upgrades(&upgrades), expected);
+    }
+
+    #[test]
+    fn schedule_id_treats_zero_timestamp_as_unscheduled() {
+        // Genesis-active forks carry `Some(0)` in chain configs (e.g. regolith on mainnet),
+        // but 0 is the onchain "unscheduled" sentinel, so `Some(0)` and `None` must produce
+        // the same commitment or the prover would diverge from the contract.
+        let with_zero =
+            UpgradeConfig { regolith_time: Some(0), canyon_time: Some(20), ..Default::default() };
+        let with_none = UpgradeConfig { canyon_time: Some(20), ..Default::default() };
+
+        assert_eq!(ScheduleId::from_upgrades(&with_zero), ScheduleId::from_upgrades(&with_none));
     }
 
     #[test]
